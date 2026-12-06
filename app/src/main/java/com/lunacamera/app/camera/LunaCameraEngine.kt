@@ -900,6 +900,7 @@ class LunaCameraEngine(
                         hdrStrength = hdrStrength,
                         shadowSliderBias = currentManual.shadowSliderBias,
                         hasUnderexposedHighlightFrame = hasHighlightFrame,
+                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge,
                         sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
                         sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
                         sensorSharpenScale = sensorTune.photoSharpenScale,

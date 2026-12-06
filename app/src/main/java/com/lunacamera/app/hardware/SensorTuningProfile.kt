@@ -9,6 +9,7 @@ package com.lunacamera.app.hardware
  */
 data class SensorTuningProfile(
     val sensorIdLabel: String,
+    val allowMultiFrameMerge: Boolean,
     val lumaDenoiseScale: Float,
     val chromaDenoiseScale: Float,
     val photoSharpenScale: Float,
@@ -30,7 +31,8 @@ data class SensorTuningProfile(
                 SupportedHardwareTier.GOOGLE_PIXEL_7A -> when {
                     isFrontCamera -> SensorTuningProfile(
                         sensorIdLabel = "Sony IMX712 Front 13MP (1/3.06 inch f/2.2)",
-                        lumaDenoiseScale = 1.08f,
+                        allowMultiFrameMerge = false,
+                        lumaDenoiseScale = 0.78f,
                         chromaDenoiseScale = 1.18f,
                         photoSharpenScale = 0.76f, // Gentle on portrait skin
                         clarityScale = 0.85f,
@@ -43,7 +45,8 @@ data class SensorTuningProfile(
                     )
                     isUltraWide -> SensorTuningProfile(
                         sensorIdLabel = "Sony IMX712 Ultra-Wide 13MP (1/3.06 inch f/2.2)",
-                        lumaDenoiseScale = 1.28f, // Compensate smaller 1/3.06" f/2.2 sensor
+                        allowMultiFrameMerge = false,
+                        lumaDenoiseScale = 0.85f,
                         chromaDenoiseScale = 1.36f,
                         photoSharpenScale = 1.18f, // Crisp wide-angle edges matching IMX787
                         clarityScale = 1.15f,
@@ -56,7 +59,8 @@ data class SensorTuningProfile(
                     )
                     else -> SensorTuningProfile(
                         sensorIdLabel = "Sony IMX787 Main 64MP (1/1.73 inch 0.8µm f/1.89 OIS)",
-                        lumaDenoiseScale = 0.82f, // Large 1/1.73" sensor -> preserve crisp micro-texture
+                        allowMultiFrameMerge = true,
+                        lumaDenoiseScale = 0.65f,
                         chromaDenoiseScale = 0.92f,
                         photoSharpenScale = 0.94f,
                         clarityScale = 1.02f,
@@ -72,7 +76,8 @@ data class SensorTuningProfile(
                 SupportedHardwareTier.VIVO_IQOO_Z10X_CN -> when {
                     isFrontCamera -> SensorTuningProfile(
                         sensorIdLabel = "iQOO Z10x Front 8MP (f/2.05)",
-                        lumaDenoiseScale = 1.24f,
+                        allowMultiFrameMerge = false,
+                        lumaDenoiseScale = 0.80f,
                         chromaDenoiseScale = 1.38f,
                         photoSharpenScale = 0.74f,
                         clarityScale = 0.88f,
@@ -85,8 +90,8 @@ data class SensorTuningProfile(
                     )
                     else -> SensorTuningProfile(
                         sensorIdLabel = "Samsung ISOCELL S5KJN1 50MP (1/2.76 inch 0.64µm f/1.8)",
-                        // S5KJN1 has 0.64um pixels on 1/2.76" -> stronger ISO-adaptive denoise + deeper HDR highlight protection
-                        lumaDenoiseScale = 1.38f,
+                        allowMultiFrameMerge = false,
+                        lumaDenoiseScale = 0.82f,
                         chromaDenoiseScale = 1.48f,
                         photoSharpenScale = 1.14f,
                         clarityScale = 1.16f,
@@ -101,7 +106,8 @@ data class SensorTuningProfile(
 
                 SupportedHardwareTier.GENERIC_ANDROID -> SensorTuningProfile(
                     sensorIdLabel = if (isFrontCamera) "Front Camera Sensor" else "Main Camera Sensor",
-                    lumaDenoiseScale = 1.05f,
+                    allowMultiFrameMerge = false,
+                    lumaDenoiseScale = 0.78f,
                     chromaDenoiseScale = 1.10f,
                     photoSharpenScale = 1.00f,
                     clarityScale = 1.00f,

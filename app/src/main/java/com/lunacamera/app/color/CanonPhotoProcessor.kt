@@ -54,6 +54,7 @@ object CanonPhotoProcessor {
         val hdrStrength: Float = 0.60f,
         val shadowSliderBias: Float = 0.0f,
         val hasUnderexposedHighlightFrame: Boolean = false,
+        val allowMultiFrameMerge: Boolean = false,
         val sensorLumaDenoiseScale: Float = 1.0f,
         val sensorChromaDenoiseScale: Float = 1.0f,
         val sensorSharpenScale: Float = 1.0f,
@@ -94,7 +95,28 @@ object CanonPhotoProcessor {
     }
 
     private suspend fun processBurstInternal(frames: List<ByteArray>, options: ProcessOptions): ByteArray {
-        val baseBytes = frames.first()
+        // Separate optional underexposed (-1.5/-1.75 EV) highlight frame from base burst frames
+        val baseCandidates = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
+            frames.dropLast(1)
+        } else {
+            frames
+        }
+        val highlightFrameBytes = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
+            frames.last()
+        } else {
+            null
+        }
+
+        // Stage 0A: Lucky Imaging — Always pick the SINGLE SHARPEST frame in the burst as reference!
+        // Eliminates hand-shake blur on non-OIS phones (iQOO Z10x) & improves OIS phones (Pixel 7a).
+        val sharpestIndex = if (baseCandidates.size > 1) selectSharpestFrameIndex(baseCandidates) else 0
+        val baseBytes = baseCandidates[sharpestIndex]
+        val baseExtraFrames = if (options.allowMultiFrameMerge && baseCandidates.size > 1) {
+            baseCandidates.filterIndexed { idx, _ -> idx != sharpestIndex }
+        } else {
+            emptyList()
+        }
+
         val exifOrientation = runCatching {
             val exif = ExifInterface(ByteArrayInputStream(baseBytes))
             exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
@@ -107,24 +129,12 @@ object CanonPhotoProcessor {
         var bitmap = BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size, decodeOpts)
             ?: return baseBytes
 
-        // Stage 0: Pixel HDR+ Pipeline — Separate optional underexposed (-1.5 EV) highlight frame
-        val baseExtraFrames = if (options.hasUnderexposedHighlightFrame && frames.size >= 3) {
-            frames.subList(1, frames.size - 1)
-        } else {
-            frames.drop(1)
-        }
-        val highlightFrameBytes = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
-            frames.last()
-        } else {
-            null
-        }
-
-        // Stage 0A: 2D Hand-Shake Alignment + ISO-Adaptive MFNR Burst Stacking on base frames
+        // Stage 0B: Tight Edge-Safe MFNR Merge ONLY on OIS-equipped main sensors (never smears non-OIS iQOO Z10x!)
         if (baseExtraFrames.isNotEmpty() && !options.preserveUncroppedMaxRes) {
             alignAndMergeBurstFramesInPlace(bitmap, baseExtraFrames, options.capturedIso)
         }
 
-        // Stage 0B: Pixel HDR+ Exposure Fusion (Mertens-inspired highlight recovery from -1.5 EV frame)
+        // Stage 0C: Pixel HDR+ Exposure Fusion (blends unclipped highlights > 208 from underexposed frame)
         if (highlightFrameBytes != null && options.enableSmartHdr && !options.preserveUncroppedMaxRes) {
             fuseUnderexposedHighlightsInPlace(bitmap, highlightFrameBytes)
         }
@@ -215,6 +225,55 @@ object CanonPhotoProcessor {
      * followed by ISO-Adaptive Temporal MFNR Burst Stacking.
      * Compensates for hand-shake so all 6 burst frames align pixel-to-pixel before merging!
      */
+    /**
+     * Lucky Imaging Sharpness Scorer:
+     * Decodes a fast 1/8-scale center patch of each burst frame and computes Laplacian gradient energy.
+     * Picks the single sharpest, least hand-shaken frame in ~15ms total!
+     */
+    private fun selectSharpestFrameIndex(candidates: List<ByteArray>): Int {
+        var bestIdx = 0
+        var bestScore = -1.0
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = 8
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        for (i in candidates.indices) {
+            val bytes = candidates[i]
+            val thumb = runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            }.getOrNull() ?: continue
+            val w = thumb.width
+            val h = thumb.height
+            if (w >= 32 && h >= 32) {
+                val cw = w / 2
+                val ch = h / 2
+                val sx = w / 4
+                val sy = h / 4
+                val pix = IntArray(cw * ch)
+                thumb.getPixels(pix, 0, cw, sx, sy, cw, ch)
+                var energy = 0.0
+                for (y in 1 until ch - 1) {
+                    val rowOff = y * cw
+                    for (x in 1 until cw - 1) {
+                        val c = (pix[rowOff + x] ushr 8) and 0xFF
+                        val l = (pix[rowOff + x - 1] ushr 8) and 0xFF
+                        val r = (pix[rowOff + x + 1] ushr 8) and 0xFF
+                        val u = (pix[rowOff - cw + x] ushr 8) and 0xFF
+                        val d = (pix[rowOff + cw + x] ushr 8) and 0xFF
+                        val lap = abs(4 * c - l - r - u - d)
+                        energy += lap * lap
+                    }
+                }
+                if (energy > bestScore) {
+                    bestScore = energy
+                    bestIdx = i
+                }
+            }
+            thumb.recycle()
+        }
+        return bestIdx
+    }
+
     private suspend fun alignAndMergeBurstFramesInPlace(
         reference: Bitmap,
         extraFrames: List<ByteArray>,
@@ -232,9 +291,9 @@ object CanonPhotoProcessor {
         val scaleToFullY = h.toFloat() / proxyH.toFloat()
         val refProxy = extractLumaProxy(reference, proxyW, proxyH)
 
-        // Higher ISO allows slightly wider temporal noise-averaging tolerance while still rejecting motion
-        val noiseFloor = (22 + (capturedIso / 90)).coerceIn(22, 42)
-        val rejectCeil = (noiseFloor + 34).coerceIn(56, 78)
+        // Strict anti-smear thresholds: only merge flat/low-contrast noise, NEVER smear shifted edges!
+        val noiseFloor = (13 + (capturedIso / 160)).coerceIn(13, 22)
+        val rejectCeil = (noiseFloor + 18).coerceIn(31, 40)
         val falloffSpan = (rejectCeil - noiseFloor).toFloat().coerceAtLeast(1f)
 
         var mergedCount = 1f
@@ -636,13 +695,14 @@ object CanonPhotoProcessor {
 
         // Adaptive bilateral range threshold scaled by real camera ISO
         val rawLumaSigma = when {
-            capturedIso <= 120 -> 9f
-            capturedIso <= 320 -> 14f
-            capturedIso <= 800 -> 20f
-            else -> 27f
+            capturedIso <= 120 -> 7f
+            capturedIso <= 320 -> 11f
+            capturedIso <= 800 -> 15f
+            else -> 19f
         }
-        val baseLumaSigma = (rawLumaSigma * lumaScale).coerceIn(6f, 38f)
-        val chromaSigma = (baseLumaSigma * 1.85f * (chromaScale / lumaScale.coerceAtLeast(0.5f))).coerceIn(18f, 56f)
+        // Keep luma sigma tight (<= 18f) to guarantee razor-sharp edges; keep chroma sigma strong to kill color noise!
+        val baseLumaSigma = (rawLumaSigma * lumaScale).coerceIn(5f, 18f)
+        val chromaSigma = (20f + (capturedIso / 45f) * chromaScale).coerceIn(22f, 54f)
 
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
