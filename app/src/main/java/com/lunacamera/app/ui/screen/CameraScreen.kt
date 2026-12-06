@@ -9,10 +9,9 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,9 +23,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,13 +54,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.lunacamera.app.R
 import com.lunacamera.app.camera.CameraViewModel
 import com.lunacamera.app.camera.CaptureMode
-import com.lunacamera.app.ui.components.LumiaModeControlsPanel
-import com.lunacamera.app.ui.components.LumiaRadialDialsOverlay
-import com.lunacamera.app.ui.components.LumiaSettingsSheet
-import com.lunacamera.app.ui.components.LumiaTopControlBar
-import com.lunacamera.app.ui.components.LumiaViewfinderOverlay
-import com.lunacamera.app.ui.theme.LumiaColors
-import kotlin.math.abs
+import com.lunacamera.app.camera.LunaVideoSubMode
+import com.lunacamera.app.camera.VideoQuality
+import com.lunacamera.app.ui.components.PixelProControlsTray
+import com.lunacamera.app.ui.components.PixelQuickSettingsSheet
+import com.lunacamera.app.ui.components.PixelSettingsSheet
+import com.lunacamera.app.ui.components.PixelViewfinderOverlay
+import com.lunacamera.app.ui.components.PixelZoomBar
+import com.lunacamera.app.ui.theme.PixelColors
+import kotlin.math.round
 
 @Composable
 fun CameraScreen(
@@ -65,12 +70,13 @@ fun CameraScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val isVideoCategory = uiState.currentMode == CaptureMode.VIDEO
 
     var shutterPressed by remember { mutableStateOf(false) }
     val shutterScale by animateFloatAsState(
         targetValue = if (shutterPressed) 0.90f else 1.0f,
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessHigh),
-        label = "ShutterScale"
+        label = "PixelShutterScale"
     )
 
     val targetIconAngle = when (uiState.deviceOrientationDeg) {
@@ -82,7 +88,7 @@ fun CameraScreen(
     val iconRotation by animateFloatAsState(
         targetValue = targetIconAngle,
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "BottomIconRotation"
+        label = "PixelIconRotation"
     )
 
     DisposableEffect(Unit) {
@@ -91,119 +97,174 @@ fun CameraScreen(
         }
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(LumiaColors.PureBlack)
+            .background(PixelColors.PureBlack)
     ) {
-        // 1. Hardware-Accelerated OpenGL ES 3.0 Camera Viewfinder SurfaceView
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            viewModel.attachSurface(holder.surface, width.coerceAtLeast(1), height.coerceAtLeast(1))
-                        }
-
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
-                            viewModel.onSurfaceSizeChanged(w, h)
-                        }
-
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            viewModel.releaseCamera()
-                        }
-                    })
-                }
-            },
+        // 1. Google Pixel Camera Rounded Viewfinder Container
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        if (size.width > 0 && size.height > 0) {
-                            viewModel.tapToFocus(offset.x / size.width, offset.y / size.height)
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp))
+                .background(PixelColors.PureBlack)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                viewModel.attachSurface(holder.surface, width.coerceAtLeast(1), height.coerceAtLeast(1))
+                            }
+
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {
+                                viewModel.onSurfaceSizeChanged(w, h)
+                            }
+
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                viewModel.releaseCamera()
+                            }
+                        })
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            if (size.width > 0 && size.height > 0) {
+                                viewModel.tapToFocus(offset.x / size.width, offset.y / size.height)
+                            }
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, _, zoom, _ ->
+                            if (zoom != 1.0f) {
+                                viewModel.updateZoom(zoom)
+                            }
+                        }
+                    }
+            )
+
+            // Minimal Pixel Top Pills + Circular AF Reticle + Live Brightness/Shadows/WB Sliders
+            PixelViewfinderOverlay(
+                uiState = uiState,
+                onToggleLiveSliders = viewModel::toggleLiveSliders,
+                onEvChange = viewModel::setEvSteps,
+                onShadowBiasChange = viewModel::setShadowSliderBias,
+                onWbChange = viewModel::setWhiteBalance,
+                onResetManual = viewModel::resetAllManualToAuto
+            )
+
+            // Floating bottom viewfinder controls: Contextual pill + Pixel Zoom Pill + Pro Tray
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+            ) {
+                // Portrait/Bokeh Aperture f-stop pill
+                if ((uiState.currentMode == CaptureMode.BOKEH || uiState.currentMode == CaptureMode.PORTRAIT) && !uiState.showProTray) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(horizontal = 32.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .background(PixelColors.PillGlass)
+                            .padding(horizontal = 14.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "f/${"%.1f".format(uiState.bokehApertureValue)}",
+                            color = PixelColors.PixelAmber,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Slider(
+                            value = uiState.bokehApertureValue,
+                            onValueChange = viewModel::setBokehAperture,
+                            valueRange = 1.4f..5.6f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = PixelColors.PixelAmber,
+                                activeTrackColor = PixelColors.PixelAmber,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(28.dp)
+                                .padding(start = 8.dp)
+                        )
+                    }
+                }
+
+                // Video Resolution/FPS quick pill
+                if (isVideoCategory && !uiState.showProTray) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(bottom = 8.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(PixelColors.PillGlass)
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        VideoQuality.entries.forEach { q ->
+                            val supported = uiState.supportedVideoQualities.contains(q)
+                            val sel = uiState.videoQuality == q
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (sel) PixelColors.PixelBlue else Color.Transparent)
+                                    .clickable(enabled = supported && !uiState.isRecording) {
+                                        viewModel.selectVideoQuality(q)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = q.label,
+                                    color = when {
+                                        sel -> Color(0xFF062E6F)
+                                        supported -> PixelColors.OnSurface
+                                        else -> PixelColors.MutedText.copy(alpha = 0.35f)
+                                    },
+                                    fontSize = 10.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
                         }
                     }
                 }
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, _, zoom, _ ->
-                        if (zoom != 1.0f) {
-                            viewModel.updateZoom(zoom)
-                        }
-                    }
-                }
-        )
 
-        // 2. Viewfinder Grid, Reticle, Color/HDR Badge, Settings & Reset Pills, Shutter Flash
-        LumiaViewfinderOverlay(
-            uiState = uiState,
-            onOpenSettings = { viewModel.setShowSettingsSheet(true) },
-            onResetManual = viewModel::resetAllManualToAuto
-        )
+                // Pixel 8 Pro / 9 Pro Compact Pro Controls Tray
+                PixelProControlsTray(
+                    uiState = uiState,
+                    onSelectTab = viewModel::selectProTab,
+                    onSetIso = viewModel::setManualIso,
+                    onSetShutter = viewModel::setManualShutterNs,
+                    onSetFocus = viewModel::setManualFocus,
+                    onSetWb = viewModel::setWhiteBalance,
+                    onSetEv = viewModel::setEvSteps,
+                    onResetAll = viewModel::resetAllManualToAuto
+                )
 
-        // 3. Lumia Camera 8.1 Concentric Semicircular Radial Dials (Zero overlap!)
-        LumiaRadialDialsOverlay(
-            uiState = uiState,
-            onSetWb = viewModel::setWhiteBalance,
-            onSetFocus = viewModel::setManualFocus,
-            onSetIso = viewModel::setManualIso,
-            onSetShutter = viewModel::setManualShutterNs,
-            onSetEv = viewModel::setEvSteps,
-            onResetAll = viewModel::resetAllManualToAuto,
-            onDismiss = { viewModel.dismissAllDials() }
-        )
+                // Iconic Google Pixel Floating Zoom Pill
+                PixelZoomBar(
+                    uiState = uiState,
+                    onSelectZoomPreset = viewModel::setZoomPreset
+                )
+            }
+        }
 
-        // 4. Lumia Camera 8.1 Top Control Strip (Flash | HDR | WB | MF | ISO | S | EV)
-        LumiaTopControlBar(
-            uiState = uiState,
-            onCycleFlash = viewModel::cycleFlashMode,
-            onCycleHdr = viewModel::cycleHdrMode,
-            onSelectDial = viewModel::toggleSingleDial,
-            modifier = Modifier.align(Alignment.TopCenter)
-        )
-
-        // 5. Bottom Deck: Modes (auto-hides when Pro dials open) + Pull-to-Pro Shutter Bar
+        // 2. Authentic Google Pixel Camera 9.x Bottom Control Deck
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(LumiaColors.MetroGlass)
+                .background(PixelColors.DeckBackground)
                 .navigationBarsPadding()
-                .padding(top = 6.dp, bottom = 14.dp)
+                .padding(top = 14.dp, bottom = 12.dp)
         ) {
-            LumiaModeControlsPanel(
-                uiState = uiState,
-                onSelectMode = viewModel::selectMode,
-                onSelectVideoQuality = viewModel::selectVideoQuality,
-                onApertureChange = viewModel::setBokehAperture
-            )
-
-            Spacer(modifier = Modifier.height(3.dp))
-
-            // Tappable Pro Fan Handle
-            Box(
-                modifier = Modifier
-                    .clickable {
-                        if (uiState.allDialsExpanded || uiState.activeDial != null) {
-                            viewModel.dismissAllDials()
-                        } else {
-                            viewModel.setAllDialsExpanded(true)
-                        }
-                    }
-                    .padding(horizontal = 12.dp, vertical = 3.dp)
-            ) {
-                val isAnyDialOpen = uiState.allDialsExpanded || uiState.activeDial != null
-                Text(
-                    text = if (isAnyDialOpen) "▼ CHẠM HOẶC KÉO XUỐNG ĐỂ THU GỌN VÒNG PRO" else "▲ KÉO NÚT CHỤP LÊN (HOẶC CHẠM) MỞ 5 VÒNG PRO",
-                    color = if (isAnyDialOpen) LumiaColors.LumiaCyan else LumiaColors.MutedText.copy(alpha = 0.88f),
-                    fontSize = 9.sp,
-                    letterSpacing = 0.8.sp,
-                    fontWeight = FontWeight.Light
-                )
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
+            // Row A: Gallery | Big Pixel Shutter Button | Switch Camera
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -211,14 +272,13 @@ fun CameraScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp)
             ) {
-                // Gallery Launcher Button
+                // Circular Gallery Button
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(LumiaColors.MetroSurface)
-                        .border(1.5.dp, LumiaColors.BrightStroke, CircleShape)
+                        .background(PixelColors.SurfaceContainerHigh)
                         .clickable {
                             val intent = if (uiState.lastCapturedUri != null) {
                                 Intent(Intent.ACTION_VIEW).apply {
@@ -234,105 +294,58 @@ fun CameraScreen(
                     Icon(
                         painter = painterResource(id = R.drawable.ic_lumia_gallery),
                         contentDescription = "Thư viện",
-                        tint = Color.White,
+                        tint = PixelColors.OnSurface,
                         modifier = Modifier
                             .size(22.dp)
                             .rotate(iconRotation)
                     )
                 }
 
-                // Zero-Shutter-Lag Lumia Shutter Button (Bounce scale + Pull Up for Pro Dials)
+                // Iconic Google Pixel Large Circular Shutter Button
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(74.dp)
+                        .size(76.dp)
                         .scale(shutterScale)
                         .clip(CircleShape)
+                        .background(PixelColors.SurfaceContainerHigh)
                         .border(
                             width = 3.dp,
-                            color = if (uiState.currentMode == CaptureMode.VIDEO) LumiaColors.CanonRed else Color.White,
+                            color = Color.White,
                             shape = CircleShape
                         )
-                        .pointerInput(uiState.allDialsExpanded, uiState.activeDial) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                shutterPressed = true
-                                val startY = down.position.y
-                                var dragTriggered = false
-                                var maxDeltaY = 0f
-
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) {
-                                            if (!dragTriggered && abs(maxDeltaY) < 28f) {
-                                                viewModel.onShutterPressed()
-                                            }
-                                            break
-                                        }
-                                        val deltaY = change.position.y - startY
-                                        if (abs(deltaY) > abs(maxDeltaY)) {
-                                            maxDeltaY = deltaY
-                                        }
-                                        if (!dragTriggered && deltaY < -34f) {
-                                            dragTriggered = true
-                                            viewModel.setAllDialsExpanded(true)
-                                            change.consume()
-                                        } else if (!dragTriggered && deltaY > 34f && (uiState.allDialsExpanded || uiState.activeDial != null)) {
-                                            dragTriggered = true
-                                            viewModel.dismissAllDials()
-                                            change.consume()
-                                        }
-                                    }
-                                } finally {
-                                    shutterPressed = false
-                                }
-                            }
+                        .clickable {
+                            shutterPressed = true
+                            viewModel.onShutterPressed()
+                            shutterPressed = false
                         }
                 ) {
-                    if (uiState.currentMode == CaptureMode.VIDEO) {
+                    if (isVideoCategory) {
                         Box(
                             modifier = Modifier
-                                .size(if (uiState.isRecording) 26.dp else 54.dp)
-                                .background(
-                                    LumiaColors.CanonRed,
-                                    if (uiState.isRecording) RoundedCornerShape(4.dp) else CircleShape
-                                )
+                                .size(if (uiState.isRecording) 26.dp else 60.dp)
+                                .clip(if (uiState.isRecording) RoundedCornerShape(6.dp) else CircleShape)
+                                .background(PixelColors.CanonRed)
                         )
                     } else {
                         Box(
-                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(58.dp)
-                                .background(Color.White.copy(alpha = 0.94f), CircleShape)
-                        ) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_lumia_photo),
-                                contentDescription = "Chụp ảnh",
-                                tint = LumiaColors.PureBlack,
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .rotate(iconRotation)
-                            )
-                        }
+                                .size(62.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                        )
                     }
                 }
 
-                // Front / Rear Camera Switch Button
+                // Circular Switch Front/Rear Camera Button
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
                         .background(
-                            if (uiState.isFrontCamera) LumiaColors.LumiaCyan.copy(alpha = 0.25f)
-                            else LumiaColors.MetroSurface
-                        )
-                        .border(
-                            1.5.dp,
-                            if (uiState.isFrontCamera) LumiaColors.LumiaCyan else LumiaColors.BrightStroke,
-                            CircleShape
+                            if (uiState.isFrontCamera) PixelColors.PixelBlueContainer
+                            else PixelColors.SurfaceContainerHigh
                         )
                         .clickable(enabled = !uiState.isRecording) {
                             viewModel.toggleFrontRearCamera()
@@ -340,29 +353,207 @@ fun CameraScreen(
                 ) {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_lumia_camera_switch),
-                        contentDescription = "Đổi camera trước/sau",
-                        tint = if (uiState.isFrontCamera) LumiaColors.LumiaCyan else Color.White,
+                        contentDescription = "Đổi camera",
+                        tint = if (uiState.isFrontCamera) PixelColors.PixelBlue else PixelColors.OnSurface,
                         modifier = Modifier
                             .size(22.dp)
                             .rotate(iconRotation)
                     )
                 }
             }
-        }
 
-        // 6. Metro Full-Screen Settings & Hardware Diagnostics Overlay
-        if (uiState.showSettingsSheet) {
-            LumiaSettingsSheet(
-                uiState = uiState,
-                onSelectPhotoColor = viewModel::updatePhotoColorStyle,
-                onSelectVideoColor = viewModel::updateVideoColorStyle,
-                onSelectAudioBitrate = viewModel::updateAudioBitrate,
-                onToggleHevc = viewModel::toggleHevc,
-                onToggleGrid = viewModel::toggleGridLines,
-                onToggleMirrorFront = viewModel::toggleMirrorFront,
-                onToggleStabilization = viewModel::toggleStabilization,
-                onClose = { viewModel.setShowSettingsSheet(false) }
-            )
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Row B: Pixel Mode Carousel (Photo modes when Ảnh active, Luna Ultra Video modes when Video active)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+            ) {
+                if (!isVideoCategory) {
+                    val actualMaxMp = uiState.topology?.mainFullResSize?.let { sz ->
+                        val mp = (sz.width.toLong() * sz.height.toLong()) / 1_000_000.0
+                        if (mp >= 10.0) "${round(mp).toInt()}MP MAX" else "${"%.1f".format(mp)}MP MAX"
+                    } ?: "${uiState.deviceProfile.maxFullResMegapixels}MP MAX"
+
+                    uiState.availablePhotoModes.forEach { mode ->
+                        val selected = (mode == uiState.currentMode) ||
+                            (uiState.currentMode == CaptureMode.ULTRAWIDE && mode == CaptureMode.PHOTO_12MP)
+                        val label = when (mode) {
+                            CaptureMode.FULL_RES_UNCROPPED -> actualMaxMp
+                            else -> mode.shortLabel
+                        }
+                        PixelModeChip(
+                            label = label,
+                            selected = selected,
+                            onClick = { viewModel.selectMode(mode) }
+                        )
+                    }
+                } else {
+                    LunaVideoSubMode.entries.forEach { sub ->
+                        PixelModeChip(
+                            label = sub.shortLabel,
+                            selected = uiState.videoSubMode == sub,
+                            onClick = { viewModel.selectVideoSubMode(sub) }
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Row C: Signature Pixel Camera 9.x Bottom Bar: [ Quick Settings | (Ảnh / Video) Pill | PRO ]
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+            ) {
+                // Bottom-Left: Quick Settings Circle Button
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (uiState.showQuickSettings) PixelColors.PixelBlue
+                            else PixelColors.SurfaceContainerHigh
+                        )
+                        .clickable { viewModel.setShowQuickSettings(!uiState.showQuickSettings) }
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_lumia_settings),
+                        contentDescription = "Cài đặt nhanh",
+                        tint = if (uiState.showQuickSettings) Color(0xFF062E6F) else PixelColors.OnSurface,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+
+                // Bottom-Center: Iconic Pixel [ Ảnh | Video ] Segmented Pill Toggle
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(PixelColors.SurfaceContainer)
+                        .padding(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (!isVideoCategory) PixelColors.SurfaceContainerHigh else Color.Transparent)
+                            .clickable(enabled = !uiState.isRecording) {
+                                viewModel.switchMainCategory(toVideo = false)
+                            }
+                            .padding(horizontal = 18.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "Ảnh",
+                            color = if (!isVideoCategory) PixelColors.OnSurface else PixelColors.MutedText,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (!isVideoCategory) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (isVideoCategory) PixelColors.SurfaceContainerHigh else Color.Transparent)
+                            .clickable(enabled = !uiState.isRecording) {
+                                viewModel.switchMainCategory(toVideo = true)
+                            }
+                            .padding(horizontal = 18.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = "Video",
+                            color = if (isVideoCategory) PixelColors.OnSurface else PixelColors.MutedText,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (isVideoCategory) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+
+                // Bottom-Right: Pixel Pro Controls Circle Button
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (uiState.showProTray) PixelColors.PixelBlue
+                            else PixelColors.SurfaceContainerHigh
+                        )
+                        .clickable { viewModel.setShowProTray(!uiState.showProTray) }
+                ) {
+                    Text(
+                        text = "PRO",
+                        color = if (uiState.showProTray) Color(0xFF062E6F) else PixelColors.OnSurface,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         }
+    }
+
+    // Floating Pixel Quick Settings Sheet Overlay
+    Box(modifier = Modifier.fillMaxSize()) {
+        PixelQuickSettingsSheet(
+            uiState = uiState,
+            onSetFlash = viewModel::setFlashMode,
+            onSetHdr = viewModel::setHdrMode,
+            onSelectPhotoColor = viewModel::updatePhotoColorStyle,
+            onSelectVideoColor = viewModel::updateVideoColorStyle,
+            onSelectVideoQuality = viewModel::selectVideoQuality,
+            onSelectVideoAspectRatio = viewModel::updateVideoAspectRatio,
+            onToggleGrid = viewModel::toggleGridLines,
+            onOpenFullSettings = { viewModel.setShowSettingsSheet(true) },
+            onDismiss = { viewModel.setShowQuickSettings(false) },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        )
+    }
+
+    // Full Material You Settings & Hardware Diagnostics Screen
+    if (uiState.showSettingsSheet) {
+        PixelSettingsSheet(
+            uiState = uiState,
+            onSelectPhotoColor = viewModel::updatePhotoColorStyle,
+            onSelectVideoColor = viewModel::updateVideoColorStyle,
+            onSelectVideoAspectRatio = viewModel::updateVideoAspectRatio,
+            onSelectVideoAudioMode = viewModel::updateVideoAudioMode,
+            onSelectAudioBitrate = viewModel::updateAudioBitrate,
+            onToggleHevc = viewModel::toggleHevc,
+            onToggleGrid = viewModel::toggleGridLines,
+            onToggleMirrorFront = viewModel::toggleMirrorFront,
+            onToggleStabilization = viewModel::toggleStabilization,
+            onClose = { viewModel.setShowSettingsSheet(false) }
+        )
+    }
+}
+
+@Composable
+private fun PixelModeChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) PixelColors.SurfaceContainerHigh else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) PixelColors.OnSurface else PixelColors.MutedText,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+        )
     }
 }

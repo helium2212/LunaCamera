@@ -53,16 +53,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun buildInitialUiState(): CameraUiState {
         val topo = engine.topology
-        val modes = buildList {
-            add(CaptureMode.PHOTO_12MP)
-            add(CaptureMode.FULL_RES_UNCROPPED)
-            if (topo.effectiveHasUltraWide) {
-                add(CaptureMode.ULTRAWIDE)
-            }
-            add(CaptureMode.PORTRAIT)
-            add(CaptureMode.BOKEH)
-            add(CaptureMode.VIDEO)
-        }
+        val photoModes = listOf(
+            CaptureMode.PHOTO_12MP,
+            CaptureMode.FULL_RES_UNCROPPED,
+            CaptureMode.PORTRAIT,
+            CaptureMode.BOKEH
+        )
 
         val qualities = buildList {
             add(VideoQuality.FHD_30)
@@ -80,8 +76,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         return CameraUiState(
             deviceProfile = profile,
             topology = topo,
-            availableModes = modes,
+            availablePhotoModes = photoModes,
             currentMode = CaptureMode.PHOTO_12MP,
+            lastPhotoMode = CaptureMode.PHOTO_12MP,
             videoQuality = defaultQuality,
             supportedVideoQualities = qualities,
             settings = CameraSettings(
@@ -111,6 +108,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         engine.detachAndClose()
     }
 
+    /**
+     * Pixel Camera 9.x bottom segmented pill toggle: [ Ảnh | Video ]
+     */
+    fun switchMainCategory(toVideo: Boolean) {
+        val state = _uiState.value
+        if (state.isRecording) return
+        val targetMode = if (toVideo) CaptureMode.VIDEO else state.lastPhotoMode
+        if (targetMode == state.currentMode) return
+        selectMode(targetMode)
+    }
+
     fun selectMode(mode: CaptureMode) {
         val state = _uiState.value
         if (state.isRecording) return
@@ -118,13 +126,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         val forceRear = (mode == CaptureMode.ULTRAWIDE || mode == CaptureMode.FULL_RES_UNCROPPED)
         val nextFront = if (forceRear) false else state.isFrontCamera
+        val nextLastPhoto = if (mode != CaptureMode.VIDEO && mode != CaptureMode.ULTRAWIDE) mode else state.lastPhotoMode
+        val nextZoom = if (mode == CaptureMode.ULTRAWIDE) {
+            state.topology?.ultraWideMinZoomRatio ?: 0.5f
+        } else 1.0f
 
         _uiState.update {
             it.copy(
                 currentMode = mode,
+                lastPhotoMode = nextLastPhoto,
                 isFrontCamera = nextFront,
-                activeDial = null,
-                allDialsExpanded = false
+                zoomRatio = nextZoom,
+                showQuickSettings = false
             )
         }
         syncEngine()
@@ -149,6 +162,56 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         syncEngine()
     }
 
+    /**
+     * Pixel Camera Zoom Pill tap (0.5x on Pixel 7a switches seamlessly to Ultra-Wide lens!)
+     */
+    fun setZoomPreset(targetZoom: Float) {
+        val state = _uiState.value
+        val hasUw = !state.isFrontCamera && state.topology?.effectiveHasUltraWide == true
+
+        if (targetZoom < 0.9f && hasUw) {
+            if (state.currentMode != CaptureMode.VIDEO && state.currentMode != CaptureMode.ULTRAWIDE) {
+                selectMode(CaptureMode.ULTRAWIDE)
+                return
+            }
+        } else if (targetZoom >= 1.0f && state.currentMode == CaptureMode.ULTRAWIDE) {
+            val backMode = state.lastPhotoMode
+            _uiState.update { it.copy(currentMode = backMode, zoomRatio = targetZoom) }
+            syncEngine()
+            engine.setZoomRatio(targetZoom)
+            return
+        }
+
+        val minZ = if (hasUw) state.topology?.ultraWideMinZoomRatio ?: 0.5f else 1.0f
+        val clamped = targetZoom.coerceIn(minZ, state.maxZoomRatio)
+        _uiState.update { it.copy(zoomRatio = clamped) }
+        engine.setZoomRatio(clamped)
+    }
+
+    fun selectVideoSubMode(subMode: LunaVideoSubMode) {
+        val state = _uiState.value
+        if (state.isRecording) return
+        val nextQuality = if (subMode == LunaVideoSubMode.PURE_VIDEO &&
+            state.videoQuality == VideoQuality.UHD_4K_60 &&
+            state.supportedVideoQualities.contains(VideoQuality.UHD_4K_30)
+        ) {
+            VideoQuality.UHD_4K_30
+        } else {
+            state.videoQuality
+        }
+        val nextZoom = if (subMode == LunaVideoSubMode.STAGE && state.zoomRatio < 1.9f) 2.0f else state.zoomRatio
+        _uiState.update {
+            it.copy(
+                videoSubMode = subMode,
+                videoQuality = nextQuality,
+                zoomRatio = nextZoom
+            )
+        }
+        syncEngine()
+        engine.setZoomRatio(nextZoom)
+        showBanner("Luna Ultra: ${subMode.badgeLabel}")
+    }
+
     fun selectVideoQuality(quality: VideoQuality) {
         val state = _uiState.value
         if (state.isRecording) return
@@ -169,44 +232,47 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun cycleFlashMode() {
-        val next = when (_uiState.value.manualControls.flashMode) {
-            FlashMode.AUTO -> FlashMode.ON
-            FlashMode.ON -> FlashMode.OFF
-            FlashMode.OFF -> FlashMode.AUTO
-        }
-        updateManual { it.copy(flashMode = next) }
+    fun setFlashMode(mode: FlashMode) {
+        updateManual { it.copy(flashMode = mode) }
     }
 
-    fun cycleHdrMode() {
-        val next = when (_uiState.value.manualControls.hdrMode) {
-            HdrMode.AUTO -> HdrMode.ON
-            HdrMode.ON -> HdrMode.OFF
-            HdrMode.OFF -> HdrMode.AUTO
-        }
-        updateManual { it.copy(hdrMode = next) }
-        showBanner("HDR: ${next.label}")
+    fun setHdrMode(mode: HdrMode) {
+        updateManual { it.copy(hdrMode = mode) }
+        showBanner(mode.label)
     }
 
-    fun toggleSingleDial(dial: LumiaDialType) {
-        _uiState.update {
-            val next = if (it.activeDial == dial) null else dial
-            it.copy(activeDial = next, allDialsExpanded = false)
-        }
-    }
-
-    fun setAllDialsExpanded(expanded: Boolean) {
+    fun setShowQuickSettings(show: Boolean) {
         _uiState.update {
             it.copy(
-                allDialsExpanded = expanded,
-                activeDial = if (expanded) null else it.activeDial
+                showQuickSettings = show,
+                showProTray = if (show) false else it.showProTray,
+                showLiveSliders = if (show) false else it.showLiveSliders
             )
         }
     }
 
-    fun dismissAllDials() {
+    fun setShowProTray(show: Boolean) {
         _uiState.update {
-            it.copy(activeDial = null, allDialsExpanded = false)
+            it.copy(
+                showProTray = show,
+                showQuickSettings = if (show) false else it.showQuickSettings,
+                showLiveSliders = if (show) false else it.showLiveSliders
+            )
+        }
+    }
+
+    fun selectProTab(tab: ProControlTab) {
+        _uiState.update { it.copy(activeProTab = tab) }
+    }
+
+    fun toggleLiveSliders() {
+        _uiState.update {
+            val next = !it.showLiveSliders
+            it.copy(
+                showLiveSliders = next,
+                showQuickSettings = if (next) false else it.showQuickSettings,
+                showProTray = if (next) false else it.showProTray
+            )
         }
     }
 
@@ -214,15 +280,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val flash = _uiState.value.manualControls.flashMode
         val hdr = _uiState.value.manualControls.hdrMode
         val reset = ManualControlsState(flashMode = flash, hdrMode = hdr)
-        _uiState.update {
-            it.copy(
-                manualControls = reset,
-                activeDial = null,
-                allDialsExpanded = false
-            )
-        }
+        _uiState.update { it.copy(manualControls = reset) }
         engine.updateManualControls(reset)
-        showBanner("Đã đặt lại các vòng xoay về AUTO")
+        showBanner("Đã đặt lại thông số về Tự động")
     }
 
     fun setWhiteBalance(option: WhiteBalanceOption) {
@@ -245,6 +305,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         updateManual { it.copy(evCompensationSteps = steps) }
     }
 
+    fun setShadowSliderBias(bias: Float) {
+        updateManual { it.copy(shadowSliderBias = bias.coerceIn(-0.5f, 0.5f)) }
+    }
+
     fun setBokehAperture(aperture: Float) {
         val clamped = aperture.coerceIn(1.4f, 5.6f)
         _uiState.update { it.copy(bokehApertureValue = clamped) }
@@ -253,7 +317,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateZoom(scaleFactor: Float) {
         val state = _uiState.value
-        val minZ = if (state.currentMode == CaptureMode.ULTRAWIDE && !state.isFrontCamera && state.topology?.effectiveHasUltraWide == true) {
+        val minZ = if (!state.isFrontCamera && state.topology?.effectiveHasUltraWide == true) {
             state.topology.ultraWideMinZoomRatio
         } else 1.0f
         val next = (state.zoomRatio * scaleFactor).coerceIn(minZ, state.maxZoomRatio)
@@ -270,18 +334,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     normalizedY = normY,
                     visible = true,
                     locked = true
-                )
+                ),
+                showQuickSettings = false
             )
         }
         focusHideJob?.cancel()
         focusHideJob = viewModelScope.launch {
-            delay(2000)
+            delay(2200)
             _uiState.update { it.copy(focusReticle = it.focusReticle.copy(visible = false)) }
         }
     }
 
     fun setShowSettingsSheet(show: Boolean) {
-        _uiState.update { it.copy(showSettingsSheet = show) }
+        _uiState.update {
+            it.copy(
+                showSettingsSheet = show,
+                showQuickSettings = if (show) false else it.showQuickSettings
+            )
+        }
     }
 
     fun updatePhotoColorStyle(style: PhotoColorStyle) {
@@ -290,6 +360,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateVideoColorStyle(style: VideoColorStyle) {
         updateSettings { it.copy(videoColorStyle = style) }
+    }
+
+    fun updateVideoAspectRatio(ratio: VideoAspectRatio) {
+        updateSettings { it.copy(videoAspectRatio = ratio) }
+    }
+
+    fun updateVideoAudioMode(mode: VideoAudioMode) {
+        updateSettings { it.copy(videoAudioMode = mode) }
     }
 
     fun updateAudioBitrate(kbps: Int) {
@@ -328,6 +406,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val s = _uiState.value
         engine.reconfigure(
             mode = s.currentMode,
+            videoSubMode = s.videoSubMode,
             frontCamera = s.isFrontCamera,
             videoQuality = s.videoQuality,
             manual = s.manualControls,
@@ -340,7 +419,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusBanner = message) }
         bannerClearJob?.cancel()
         bannerClearJob = viewModelScope.launch {
-            delay(2200)
+            delay(2000)
             _uiState.update { it.copy(statusBanner = null) }
         }
     }

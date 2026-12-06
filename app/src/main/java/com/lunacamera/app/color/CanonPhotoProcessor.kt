@@ -52,6 +52,8 @@ object CanonPhotoProcessor {
         val capturedIso: Int = 200,
         val enableSmartHdr: Boolean = true,
         val hdrStrength: Float = 0.60f,
+        val shadowSliderBias: Float = 0.0f, // Pixel Live Shadows slider (-0.5 .. +0.5)
+        val hasUnderexposedHighlightFrame: Boolean = false, // Last frame in burst is -1.5 EV Pixel HDR+ highlight frame
         val targetStandard12Mp: Boolean,
         val preserveUncroppedMaxRes: Boolean,
         val applyPortraitEnhancement: Boolean,
@@ -100,9 +102,26 @@ object CanonPhotoProcessor {
         var bitmap = BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size, decodeOpts)
             ?: return baseBytes
 
-        // Stage 0: 2D Hand-Shake Alignment + 6-Frame ISO-Adaptive MFNR Burst Stacking
-        if (frames.size > 1 && !options.preserveUncroppedMaxRes) {
-            alignAndMergeBurstFramesInPlace(bitmap, frames.drop(1), options.capturedIso)
+        // Stage 0: Pixel HDR+ Pipeline — Separate optional underexposed (-1.5 EV) highlight frame
+        val baseExtraFrames = if (options.hasUnderexposedHighlightFrame && frames.size >= 3) {
+            frames.subList(1, frames.size - 1)
+        } else {
+            frames.drop(1)
+        }
+        val highlightFrameBytes = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
+            frames.last()
+        } else {
+            null
+        }
+
+        // Stage 0A: 2D Hand-Shake Alignment + ISO-Adaptive MFNR Burst Stacking on base frames
+        if (baseExtraFrames.isNotEmpty() && !options.preserveUncroppedMaxRes) {
+            alignAndMergeBurstFramesInPlace(bitmap, baseExtraFrames, options.capturedIso)
+        }
+
+        // Stage 0B: Pixel HDR+ Exposure Fusion (Mertens-inspired highlight recovery from -1.5 EV frame)
+        if (highlightFrameBytes != null && options.enableSmartHdr && !options.preserveUncroppedMaxRes) {
+            fuseUnderexposedHighlightsInPlace(bitmap, highlightFrameBytes)
         }
 
         bitmap = orientAndMirrorMutable(bitmap, exifOrientation, options.mirrorHorizontal)
@@ -148,6 +167,7 @@ object CanonPhotoProcessor {
             portraitBoost = options.applyPortraitEnhancement,
             enableSmartHdr = options.enableSmartHdr,
             hdrStrength = options.hdrStrength,
+            shadowSliderBias = options.shadowSliderBias,
             isMaxRes = options.preserveUncroppedMaxRes
         )
 
@@ -232,24 +252,29 @@ object CanonPhotoProcessor {
                     val yEnd = min(h, yStart + rowsPerBand)
                     if (yStart >= yEnd) return@async
 
-                    val refRow = IntArray(w)
-                    val altRow = IntArray(w)
+                    val bandH = yEnd - yStart
+                    val refBand = IntArray(w * bandH)
+                    synchronized(reference) {
+                        reference.getPixels(refBand, 0, w, 0, yStart, w, bandH)
+                    }
+                    val altYMin = (yStart + fineDy).coerceIn(0, h - 1)
+                    val altYMax = (yEnd + fineDy).coerceIn(altYMin + 1, h)
+                    val altBandH = altYMax - altYMin
+                    val altBand = IntArray(w * altBandH)
+                    synchronized(alt) {
+                        alt.getPixels(altBand, 0, w, 0, altYMin, w, altBandH)
+                    }
+
+                    val xMin = max(0, -fineDx)
+                    val xMax = min(w - 1, w - 1 - fineDx)
                     for (y in yStart until yEnd) {
                         val ay = y + fineDy
-                        if (ay < 0 || ay >= h) continue
-
-                        synchronized(reference) {
-                            reference.getPixels(refRow, 0, w, 0, y, w, 1)
-                        }
-                        synchronized(alt) {
-                            alt.getPixels(altRow, 0, w, 0, ay, w, 1)
-                        }
-
-                        val xMin = max(0, -fineDx)
-                        val xMax = min(w - 1, w - 1 - fineDx)
+                        if (ay < altYMin || ay >= altYMax) continue
+                        val refOff = (y - yStart) * w
+                        val altOff = (ay - altYMin) * w + fineDx
                         for (x in xMin..xMax) {
-                            val rp = refRow[x]
-                            val ap = altRow[x + fineDx]
+                            val rp = refBand[refOff + x]
+                            val ap = altBand[altOff + x]
                             val rr = (rp ushr 16) and 0xFF
                             val rg = (rp ushr 8) and 0xFF
                             val rb = rp and 0xFF
@@ -265,13 +290,12 @@ object CanonPhotoProcessor {
                                 val nr = ((rr * baseWeight + ar * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
                                 val ng = ((rg * baseWeight + ag * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
                                 val nb = ((rb * baseWeight + ab * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
-                                refRow[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                                refBand[refOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                             }
                         }
-
-                        synchronized(reference) {
-                            reference.setPixels(refRow, 0, w, 0, y, w, 1)
-                        }
+                    }
+                    synchronized(reference) {
+                        reference.setPixels(refBand, 0, w, 0, yStart, w, bandH)
                     }
                 }
             }
@@ -279,6 +303,107 @@ object CanonPhotoProcessor {
             alt.recycle()
             mergedCount += 1f
         }
+    }
+
+    /**
+     * Google Pixel HDR+ Highlight Exposure Fusion (Mertens-inspired):
+     * Aligns the -1.5 EV underexposed frame to the merged base frame and smoothly blends
+     * its crisp, unclipped highlight details (windows, clouds, lamps) into regions where
+     * the base frame approaches clipping (luma > 192), eliminating blown-out smartphone highlights
+     * while keeping Canon filmic roll-off natural.
+     */
+    private suspend fun fuseUnderexposedHighlightsInPlace(
+        base: Bitmap,
+        underexposedBytes: ByteArray
+    ) = coroutineScope {
+        val w = base.width
+        val h = base.height
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = false
+        }
+        val dark = runCatching {
+            BitmapFactory.decodeByteArray(underexposedBytes, 0, underexposedBytes.size, opts)
+        }.getOrNull() ?: return@coroutineScope
+
+        if (dark.width != w || dark.height != h) {
+            dark.recycle()
+            return@coroutineScope
+        }
+
+        // Align dark frame to base frame using normalized brightness proxy
+        val proxyW = 160
+        val proxyH = (h * proxyW / w).coerceIn(90, 220)
+        val refProxy = extractLumaProxy(base, proxyW, proxyH)
+        val darkProxy = extractLumaProxy(dark, proxyW, proxyH)
+        // Brighten darkProxy by ~1.5x for accurate SAD matching against base
+        for (i in darkProxy.indices) {
+            darkProxy[i] = (darkProxy[i] * 3 / 2).coerceAtMost(255)
+        }
+        val (pdx, pdy) = estimateTranslationOffset(refProxy, darkProxy, proxyW, proxyH, maxShift = 6)
+        val shiftX = (pdx * (w.toFloat() / proxyW.toFloat())).roundToInt().coerceIn(-64, 64)
+        val shiftY = (pdy * (h.toFloat() / proxyH.toFloat())).roundToInt().coerceIn(-64, 64)
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val rowsPerBand = (h + cores - 1) / cores
+
+        val jobs = (0 until cores).map { band ->
+            async(Dispatchers.Default) {
+                val yStart = band * rowsPerBand
+                val yEnd = min(h, yStart + rowsPerBand)
+                if (yStart >= yEnd) return@async
+
+                val bandH = yEnd - yStart
+                val baseBand = IntArray(w * bandH)
+                synchronized(base) {
+                    base.getPixels(baseBand, 0, w, 0, yStart, w, bandH)
+                }
+                val darkYMin = (yStart + shiftY).coerceIn(0, h - 1)
+                val darkYMax = (yEnd + shiftY).coerceIn(darkYMin + 1, h)
+                val darkBandH = darkYMax - darkYMin
+                val darkBand = IntArray(w * darkBandH)
+                synchronized(dark) {
+                    dark.getPixels(darkBand, 0, w, 0, darkYMin, w, darkBandH)
+                }
+
+                val xMin = max(0, -shiftX)
+                val xMax = min(w - 1, w - 1 - shiftX)
+                for (y in yStart until yEnd) {
+                    val dy = y + shiftY
+                    if (dy < darkYMin || dy >= darkYMax) continue
+                    val bOff = (y - yStart) * w
+                    val dOff = (dy - darkYMin) * w + shiftX
+                    for (x in xMin..xMax) {
+                        val bp = baseBand[bOff + x]
+                        val br = (bp ushr 16) and 0xFF
+                        val bg = (bp ushr 8) and 0xFF
+                        val bb = bp and 0xFF
+                        val maxCh = max(br, max(bg, bb))
+                        // Only fuse into near-clipped highlights (> 198)
+                        if (maxCh > 198) {
+                            val dp = darkBand[dOff + x]
+                            val dr = (dp ushr 16) and 0xFF
+                            val dg = (dp ushr 8) and 0xFF
+                            val db = dp and 0xFF
+                            // Smooth cubic ramp 198..255, capped at 0.62 weight so highlights stay luminous & Canon-natural
+                            val t = ((maxCh - 198f) / 57f).coerceIn(0f, 1f)
+                            val wDark = (t * t * (3f - 2f * t)) * 0.62f
+                            val wBase = 1f - wDark
+                            // Gentle exposure lift (+18%) on dark frame so transition is seamless without grey halos
+                            val nr = (br * wBase + min(255f, dr * 1.18f) * wDark).toInt().coerceIn(0, 255)
+                            val ng = (bg * wBase + min(255f, dg * 1.18f) * wDark).toInt().coerceIn(0, 255)
+                            val nb = (bb * wBase + min(255f, db * 1.18f) * wDark).toInt().coerceIn(0, 255)
+                            baseBand[bOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        }
+                    }
+                }
+                synchronized(base) {
+                    base.setPixels(baseBand, 0, w, 0, yStart, w, bandH)
+                }
+            }
+        }
+        jobs.awaitAll()
+        dark.recycle()
     }
 
     private fun extractLumaProxy(bmp: Bitmap, pw: Int, ph: Int): IntArray {
@@ -409,8 +534,10 @@ object CanonPhotoProcessor {
                     src.getPixels(bandPixels, 0, srcW, 0, srcYMinBand, srcW, bandSrcH)
                 }
 
-                val dstRow = IntArray(dstW)
+                val bandDstH = yEnd - yStart
+                val dstBand = IntArray(dstW * bandDstH)
                 for (dy in yStart until yEnd) {
+                    val dstOff = (dy - yStart) * dstW
                     val sy0 = dy * scaleY
                     val sy1 = (dy + 1) * scaleY
                     val iy0 = floor(sy0).toInt().coerceIn(srcYMinBand, srcYMaxBand - 1)
@@ -447,11 +574,11 @@ object CanonPhotoProcessor {
                         val r = (rAcc * inv + 0.5f).toInt().coerceIn(0, 255)
                         val g = (gAcc * inv + 0.5f).toInt().coerceIn(0, 255)
                         val b = (bAcc * inv + 0.5f).toInt().coerceIn(0, 255)
-                        dstRow[dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        dstBand[dstOff + dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                     }
-                    synchronized(dst) {
-                        dst.setPixels(dstRow, 0, dstW, 0, dy, dstW, 1)
-                    }
+                }
+                synchronized(dst) {
+                    dst.setPixels(dstBand, 0, dstW, 0, yStart, dstW, bandDstH)
                 }
             }
         }
@@ -513,8 +640,10 @@ object CanonPhotoProcessor {
                     crPlane[i] = (r - luma) * 0.713f
                 }
 
-                val outRow = IntArray(w)
+                val outBandH = yEnd - yStart
+                val outBand = IntArray(w * outBandH)
                 for (y in yStart until yEnd) {
+                    val outOff = (y - yStart) * w
                     val ly = y - readStart
                     val lyUp = max(0, ly - 1)
                     val lyDn = min(readH - 1, ly + 1)
@@ -522,8 +651,8 @@ object CanonPhotoProcessor {
                     val rowU = lyUp * w
                     val rowD = lyDn * w
 
-                    outRow[0] = srcBand[rowC]
-                    outRow[w - 1] = srcBand[rowC + w - 1]
+                    outBand[outOff] = srcBand[rowC]
+                    outBand[outOff + w - 1] = srcBand[rowC + w - 1]
 
                     for (x in 1 until w - 1) {
                         val idx = rowC + x
@@ -649,12 +778,11 @@ object CanonPhotoProcessor {
                         val nr = (fY + 1.402f * fCr).toInt().coerceIn(0, 255)
                         val ng = (fY - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
                         val nb = (fY + 1.772f * fCb).toInt().coerceIn(0, 255)
-                        outRow[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
-
-                    synchronized(bitmap) {
-                        bitmap.setPixels(outRow, 0, w, 0, y, w, 1)
-                    }
+                }
+                synchronized(bitmap) {
+                    bitmap.setPixels(outBand, 0, w, 0, yStart, w, outBandH)
                 }
             }
         }
@@ -749,6 +877,7 @@ object CanonPhotoProcessor {
         portraitBoost: Boolean,
         enableSmartHdr: Boolean,
         hdrStrength: Float,
+        shadowSliderBias: Float,
         isMaxRes: Boolean
     ) = coroutineScope {
         val w = bitmap.width
@@ -840,7 +969,7 @@ object CanonPhotoProcessor {
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val rowsPerBand = (h + cores - 1) / cores
         // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
-        val shadowGain = if (enableSmartHdr) 0.22f * hdrStrength else 0f
+        val shadowGain = ((if (enableSmartHdr) 0.22f * hdrStrength else 0f) + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.52f)
         val highlightCompress = if (enableSmartHdr) 0.30f * hdrStrength else 0f
         // Midtone optical clarity punch (makes photos look crisp & glass-clear)
         val clarityAmount = if (portraitBoost) 0.14f else 0.22f
@@ -859,25 +988,28 @@ object CanonPhotoProcessor {
                 val yEnd = min(h, yStart + rowsPerBand)
                 if (yStart >= yEnd) return@async
 
-                val prevRow = IntArray(w)
-                val currRow = IntArray(w)
-                val nextRow = IntArray(w)
-                val outRow = IntArray(w)
+                val readStart = max(0, yStart - 1)
+                val readEnd = min(h, yEnd + 1)
+                val readH = readEnd - readStart
+                val inBand = IntArray(w * readH)
+                synchronized(bitmap) {
+                    bitmap.getPixels(inBand, 0, w, 0, readStart, w, readH)
+                }
+                val outBandH = yEnd - yStart
+                val outBand = IntArray(w * outBandH)
 
                 for (y in yStart until yEnd) {
-                    val yPrev = max(0, y - 1)
-                    val yNext = min(h - 1, y + 1)
-                    synchronized(bitmap) {
-                        bitmap.getPixels(prevRow, 0, w, 0, yPrev, w, 1)
-                        bitmap.getPixels(currRow, 0, w, 0, y, w, 1)
-                        bitmap.getPixels(nextRow, 0, w, 0, yNext, w, 1)
-                    }
+                    val ly = y - readStart
+                    val rowC = ly * w
+                    val rowU = max(0, ly - 1) * w
+                    val rowD = min(readH - 1, ly + 1) * w
+                    val outOff = (y - yStart) * w
 
                     val my = (y * (mapH - 1)) / h
                     val mapRowOff = my * mapW
 
                     for (x in 0 until w) {
-                        val p = currRow[x]
+                        val p = inBand[rowC + x]
                         var r = (p ushr 16) and 0xFF
                         var g = (p ushr 8) and 0xFF
                         var b = p and 0xFF
@@ -911,10 +1043,10 @@ object CanonPhotoProcessor {
 
                         // 2. Post-Denoise Edge-Only Unsharp Mask (razor-sharp clean details)
                         if (x in 1 until w - 1) {
-                            val pl = currRow[x - 1]
-                            val pr = currRow[x + 1]
-                            val pu = prevRow[x]
-                            val pd = nextRow[x]
+                            val pl = inBand[rowC + x - 1]
+                            val pr = inBand[rowC + x + 1]
+                            val pu = inBand[rowU + x]
+                            val pd = inBand[rowD + x]
 
                             val avgLuma = (
                                 (((pl ushr 16) and 0xFF) * 77 + ((pl ushr 8) and 0xFF) * 150 + (pl and 0xFF) * 29) +
@@ -944,12 +1076,11 @@ object CanonPhotoProcessor {
                             ng = max(0, ng - 3)
                             nb = min(255, nb + 4)
                         }
-                        outRow[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
-
-                    synchronized(bitmap) {
-                        bitmap.setPixels(outRow, 0, w, 0, y, w, 1)
-                    }
+                }
+                synchronized(bitmap) {
+                    bitmap.setPixels(outBand, 0, w, 0, yStart, w, outBandH)
                 }
             }
         }

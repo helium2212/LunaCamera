@@ -19,15 +19,20 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 /**
- * OpenGL ES 3.0 Dual-Surface EGL Renderer (v2).
+ * OpenGL ES 3.0 Dual-Surface EGL Renderer (v6.0).
  *
- * Fixes from v1:
- * - Accurate sensor-orientation rotation matrix (90 deg rear / 270 deg front) for Portrait viewfinder.
- * - Zero-distortion Center-Crop aspect ratio scaling between camera buffer (4:3 or 16:9) and screen (20:9).
- * - Proper 1:1 unstretched landscape frame delivery to MediaRecorder (paired with MP4 orientationHint).
- * - Automatic EGL fallback if ES3 recordable config is unavailable on a specific GPU driver.
+ * Key v6.0 Video Recording Fixes & Insta360 Luna Ultra Upgrades:
+ * - Fixes frozen/static video bug on Pixel 7a (Tensor G2) & iQOO Z10x (Dimensity 7300):
+ *   1) Uses strictly monotonic System.nanoTime() (CLOCK_MONOTONIC) matching MediaRecorder's audio clock
+ *      instead of SurfaceTexture.timestamp (which uses CLOCK_BOOTTIME and freezes MP4 muxers!).
+ *   2) Two-phase recording start: prepareRecorderSurface() -> MediaRecorder.start() -> beginRecordingFrames()
+ *      so BufferQueue never stalls before the encoder is running.
+ *   3) Always restores previewEglSurface as current after swapping encoder buffer.
+ * - Supports Insta360 Luna Ultra TimeShift (5x Hyperlapse) frame decimation & compressed timestamps.
+ * - Supports Insta360 Luna Ultra 2.35:1 CinemaScope widescreen & 5 Leica/PureVideo/I-Log GPU profiles.
  */
 class LunaGlVideoRenderer {
 
@@ -56,6 +61,7 @@ class LunaGlVideoRenderer {
     private var uHighlightRollLoc: Int = -1
     private var uSharpenLoc: Int = -1
     private var uTexelSizeLoc: Int = -1
+    private var uCinemaBarsLoc: Int = -1
 
     private val texMatrix = FloatArray(16)
     private val previewMvp = FloatArray(16)
@@ -75,6 +81,16 @@ class LunaGlVideoRenderer {
     @Volatile
     private var isFrontMirrored: Boolean = false
 
+    // Monotonic presentation timestamp tracking for rock-solid MP4 muxing & TimeShift
+    private var recordingStartPtsNs: Long = 0L
+    private var lastRecordedPtsNs: Long = 0L
+    private var incomingFrameCounter: Long = 0L
+    private var writtenFrameCounter: Long = 0L
+    @Volatile
+    private var recordingTargetFps: Int = 30
+    @Volatile
+    private var timeShiftSpeedMultiplier: Int = 1 // 1 = normal, 5 = TimeShift 5x Hyperlapse
+
     private val shaderParamsRef = AtomicReference(
         ColorScienceProfiles.forPhotoPreview(PhotoColorStyle.CANON_STANDARD, 1.03f)
     )
@@ -89,11 +105,6 @@ class LunaGlVideoRenderer {
 
     fun updateColorParams(params: ShaderColorParams) {
         shaderParamsRef.set(params)
-    }
-
-    fun setCameraGeometry(sensorOrientationDegrees: Int, frontMirrored: Boolean) {
-        sensorOrientationDeg = sensorOrientationDegrees
-        isFrontMirrored = frontMirrored
     }
 
     fun initialize(
@@ -148,10 +159,16 @@ class LunaGlVideoRenderer {
         }
     }
 
-    fun startRecordingToSurface(recorderSurface: Surface, width: Int, height: Int) {
+    /**
+     * Phase 1: Create EGLWindowSurface for MediaRecorder BEFORE calling recorder.start().
+     * Does NOT pump frames yet so MediaCodec BufferQueue never stalls!
+     */
+    fun prepareRecorderSurface(recorderSurface: Surface, width: Int, height: Int): Boolean {
         val latch = CountDownLatch(1)
+        var ok = false
         glHandler?.post {
             try {
+                isRecordingActive = false
                 destroyRecorderSurfaceInternal()
                 recorderWidth = width.coerceAtLeast(1)
                 recorderHeight = height.coerceAtLeast(1)
@@ -159,13 +176,32 @@ class LunaGlVideoRenderer {
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY && config != null) {
                     val attribs = intArrayOf(EGL14.EGL_NONE)
                     recorderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, recorderSurface, attribs, 0)
-                    isRecordingActive = (recorderEglSurface != EGL14.EGL_NO_SURFACE)
+                    ok = (recorderEglSurface != EGL14.EGL_NO_SURFACE)
                 }
             } finally {
                 latch.countDown()
             }
         }
         latch.await(2, TimeUnit.SECONDS)
+        return ok
+    }
+
+    /**
+     * Phase 2: Called right AFTER MediaRecorder.start() succeeds to begin pumping GPU frames.
+     */
+    fun beginRecordingFrames(targetFps: Int, speedMultiplier: Int = 1) {
+        val latch = CountDownLatch(1)
+        glHandler?.post {
+            recordingTargetFps = targetFps.coerceIn(24, 60)
+            timeShiftSpeedMultiplier = speedMultiplier.coerceIn(1, 15)
+            recordingStartPtsNs = System.nanoTime()
+            lastRecordedPtsNs = 0L
+            incomingFrameCounter = 0L
+            writtenFrameCounter = 0L
+            isRecordingActive = (recorderEglSurface != EGL14.EGL_NO_SURFACE)
+            latch.countDown()
+        }
+        latch.await(1, TimeUnit.SECONDS)
     }
 
     fun stopRecording() {
@@ -317,6 +353,7 @@ class LunaGlVideoRenderer {
         uHighlightRollLoc = GLES30.glGetUniformLocation(programId, "uHighlightRoll")
         uSharpenLoc = GLES30.glGetUniformLocation(programId, "uSharpen")
         uTexelSizeLoc = GLES30.glGetUniformLocation(programId, "uTexelSize")
+        uCinemaBarsLoc = GLES30.glGetUniformLocation(programId, "uCinemaBars")
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -326,16 +363,8 @@ class LunaGlVideoRenderer {
         return shader
     }
 
-    /**
-     * Computes exact MVP transform for the Portrait viewfinder:
-     * 1. Rotates landscape camera OES buffer clockwise by sensorOrientationDeg (90 rear, 270 front) -> upright!
-     * 2. Applies center-crop scale so camera aspect (4:3 or 16:9) fills the 20:9 display with ZERO stretching.
-     * 3. Mirrors horizontally in screen space for natural front-camera selfie preview.
-     */
     private fun isTexMatrixAlreadyRotated90(): Boolean {
-        // When Camera2 HAL / SurfaceTexture bakes the 90/270 deg sensor rotation into texMatrix,
-        // the off-diagonal terms [1] and [4] are +/-1 while [0] and [5] are 0.
-        return kotlin.math.abs(texMatrix[1]) > 0.5f && kotlin.math.abs(texMatrix[4]) > 0.5f
+        return abs(texMatrix[1]) > 0.5f && abs(texMatrix[4]) > 0.5f
     }
 
     private fun buildPreviewMvpMatrix(outMvp: FloatArray) {
@@ -343,13 +372,11 @@ class LunaGlVideoRenderer {
         val rotated90or270 = (rot == 90 || rot == 270)
         val texAlreadyRotated = isTexMatrixAlreadyRotated90()
 
-        // True upright portrait aspect of the camera image (e.g. 1080/1440 = 0.75 for 4:3)
         val uprightW = if (rotated90or270) streamBufferHeight.toFloat() else streamBufferWidth.toFloat()
         val uprightH = if (rotated90or270) streamBufferWidth.toFloat() else streamBufferHeight.toFloat()
         val imageAspect = (uprightW / uprightH).coerceAtLeast(0.1f)
         val viewAspect = (previewWidth.toFloat() / previewHeight.toFloat()).coerceAtLeast(0.1f)
 
-        // Exact center-crop scale factors in upright screen space -> ZERO stretching!
         var scaleX = 1f
         var scaleY = 1f
         if (imageAspect > viewAspect) {
@@ -365,17 +392,11 @@ class LunaGlVideoRenderer {
             Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
         }
 
-        // Only apply manual rotation if SurfaceTexture's texMatrix did NOT already rotate the buffer!
         if (!texAlreadyRotated && rotated90or270) {
             Matrix.rotateM(outMvp, 0, -rot.toFloat(), 0f, 0f, 1f)
         }
     }
 
-    /**
-     * Computes exact MVP transform for the MediaRecorder hardware encoder surface:
-     * Ensures the frame written into the landscape encoder surface (e.g. 1920x1080 / 3840x2160)
-     * is un-rotated landscape matching MediaRecorder.setOrientationHint().
-     */
     private fun buildRecorderMvpMatrix(outMvp: FloatArray) {
         val bufAspect = (streamBufferWidth.toFloat() / streamBufferHeight.toFloat()).coerceAtLeast(0.1f)
         val recAspect = (recorderWidth.toFloat() / recorderHeight.toFloat()).coerceAtLeast(0.1f)
@@ -391,7 +412,6 @@ class LunaGlVideoRenderer {
         Matrix.setIdentityM(outMvp, 0)
         Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
 
-        // If SurfaceTexture pre-rotated the frame to portrait, un-rotate back to landscape for the encoder
         if (isTexMatrixAlreadyRotated90()) {
             val rot = ((sensorOrientationDeg % 360) + 360) % 360
             Matrix.rotateM(outMvp, 0, rot.toFloat(), 0f, 0f, 1f)
@@ -405,24 +425,48 @@ class LunaGlVideoRenderer {
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
-        val timestampNs = st.timestamp
 
-        // 1. On-screen Portrait Preview
+        // 1. Render on-screen Portrait Preview
         buildPreviewMvpMatrix(previewMvp)
-        drawQuad(previewWidth, previewHeight, previewMvp)
+        drawQuad(previewWidth, previewHeight, previewMvp, isRecorderTarget = false)
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
-        // 2. Real-time Insta360 Luna Ultra GPU-Graded Video Recording Surface
+        // 2. Render to MediaRecorder Hardware Encoder Surface with STRICT CLOCK_MONOTONIC PTS!
         if (isRecordingActive && recorderEglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglMakeCurrent(eglDisplay, recorderEglSurface, recorderEglSurface, eglContext)
-            buildRecorderMvpMatrix(recorderMvp)
-            drawQuad(recorderWidth, recorderHeight, recorderMvp)
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, recorderEglSurface, timestampNs)
-            EGL14.eglSwapBuffers(eglDisplay, recorderEglSurface)
+            val speed = timeShiftSpeedMultiplier
+            val shouldEncodeThisFrame = (speed <= 1) || (incomingFrameCounter % speed.toLong() == 0L)
+            incomingFrameCounter++
+
+            if (shouldEncodeThisFrame) {
+                val nowMonotonicNs = System.nanoTime()
+                val ptsNs = if (speed > 1) {
+                    // TimeShift Hyperlapse: emit tightly spaced smooth 30fps timestamps
+                    val frameStepNs = 1_000_000_000L / recordingTargetFps.toLong()
+                    recordingStartPtsNs + writtenFrameCounter * frameStepNs
+                } else {
+                    // Normal real-time video: strictly monotonic CLOCK_MONOTONIC matching AudioTrack!
+                    if (lastRecordedPtsNs == 0L) {
+                        nowMonotonicNs
+                    } else {
+                        nowMonotonicNs.coerceAtLeast(lastRecordedPtsNs + 1_000_000L)
+                    }
+                }
+                lastRecordedPtsNs = ptsNs
+                writtenFrameCounter++
+
+                if (EGL14.eglMakeCurrent(eglDisplay, recorderEglSurface, recorderEglSurface, eglContext)) {
+                    buildRecorderMvpMatrix(recorderMvp)
+                    drawQuad(recorderWidth, recorderHeight, recorderMvp, isRecorderTarget = true)
+                    EGLExt.eglPresentationTimeANDROID(eglDisplay, recorderEglSurface, ptsNs)
+                    EGL14.eglSwapBuffers(eglDisplay, recorderEglSurface)
+                }
+                // Always restore preview surface as current so next updateTexImage() never hits encoder surface
+                EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            }
         }
     }
 
-    private fun drawQuad(viewportW: Int, viewportH: Int, mvpMatrix: FloatArray) {
+    private fun drawQuad(viewportW: Int, viewportH: Int, mvpMatrix: FloatArray, isRecorderTarget: Boolean) {
         val params = shaderParamsRef.get()
         GLES30.glViewport(0, 0, viewportW, viewportH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -443,6 +487,8 @@ class LunaGlVideoRenderer {
         GLES30.glUniform1f(uHighlightRollLoc, params.highlightRollOff)
         GLES30.glUniform1f(uSharpenLoc, params.sharpenAmount)
         GLES30.glUniform2f(uTexelSizeLoc, 1f / viewportW.toFloat(), 1f / viewportH.toFloat())
+        // Apply 2.35:1 CinemaScope letterbox bars in encoder landscape space (top/bottom 12.2%)
+        GLES30.glUniform1f(uCinemaBarsLoc, if (params.cinemaScope235 && isRecorderTarget) 0.122f else 0.0f)
 
         vertexBuffer.position(0)
         GLES30.glEnableVertexAttribArray(0)
@@ -474,9 +520,11 @@ layout(location = 1) in vec2 aTexCoord;
 uniform mat4 uMvpMatrix;
 uniform mat4 uTexMatrix;
 out vec2 vTexCoord;
+out vec2 vRawUv;
 void main() {
     gl_Position = uMvpMatrix * vec4(aPos, 0.0, 1.0);
     vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vRawUv = aTexCoord;
 }
 """
 
@@ -485,6 +533,7 @@ void main() {
 precision highp float;
 
 in vec2 vTexCoord;
+in vec2 vRawUv;
 out vec4 fragColor;
 
 uniform samplerExternalOES sTexture;
@@ -497,6 +546,7 @@ uniform float uShadowLift;
 uniform float uHighlightRoll;
 uniform float uSharpen;
 uniform vec2 uTexelSize;
+uniform float uCinemaBars;
 
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -514,6 +564,12 @@ vec3 hsv2rgb(vec3 c) {
 }
 
 void main() {
+    // 2.35:1 CinemaScope Anamorphic letterbox bars when enabled
+    if (uCinemaBars > 0.001 && (vRawUv.y < uCinemaBars || vRawUv.y > (1.0 - uCinemaBars))) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
     vec3 col = texture(sTexture, vTexCoord).rgb;
 
     if (uSharpen > 0.01) {
@@ -530,7 +586,7 @@ void main() {
     col += col * (uShadowLift * shadowWeight);
 
     vec3 rolled = col / (vec3(1.0) + col * uHighlightRoll) * (1.0 + uHighlightRoll);
-    col = mix(col, rolled, smoothstep(0.62, 1.0, luma));
+    col = mix(col, rolled, smoothstep(0.60, 1.0, luma));
 
     col.r *= (1.0 + uWarmth + uTint * 0.5);
     col.g *= (1.0 - uTint * 0.45);
@@ -554,7 +610,7 @@ void main() {
         hsv.z = mix(hsv.z, hsv.z * 0.97, greenMask);
         col = hsv2rgb(hsv);
     } else if (uMode == 1 || uMode == 2) {
-        // INSTA360 LUNA ULTRA (LEICA SUMMICRON VIDEO COLOR SCIENCE)
+        // INSTA360 LUNA ULTRA (LEICA VIVID / NATURAL / PUREVIDEO HDR)
         mat3 leicaCcm = mat3(
             1.028, -0.012,  0.006,
            -0.006,  1.016, -0.008,
@@ -572,8 +628,24 @@ void main() {
         float newLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
         col += vec3(-0.006, 0.002, 0.010) * pow(1.0 - newLuma, 3.0);
         col += vec3(0.008, 0.003, -0.004) * pow(newLuma, 3.0);
+    } else if (uMode == 4) {
+        // INSTA360 LUNA ULTRA • LEICA CHROME (Cinematic filmic contrast & muted foliage)
+        mat3 chromeCcm = mat3(
+            1.045, -0.018,  0.012,
+           -0.012,  1.005, -0.010,
+           -0.018,  0.012,  1.028
+        );
+        col = clamp(chromeCcm * col, 0.0, 1.0);
+        vec3 hsv = rgb2hsv(col);
+        float greenMask = smoothstep(0.18, 0.25, hsv.x) * (1.0 - smoothstep(0.40, 0.48, hsv.x));
+        hsv.y = mix(hsv.y, hsv.y * 0.78, greenMask);
+        hsv.z = mix(hsv.z, hsv.z * 0.92, greenMask);
+        col = hsv2rgb(hsv);
+        float cLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col += vec3(-0.010, -0.002, 0.012) * pow(1.0 - cLuma, 2.6);
+        col += vec3(0.012, 0.006, -0.006) * pow(cLuma, 2.6);
     } else {
-        // INSTA360 LUNA ULTRA I-LOG
+        // INSTA360 LUNA ULTRA I-LOG (Flat curve for DaVinci Resolve)
         col = log(1.0 + col * 7.5) / log(8.5);
     }
 

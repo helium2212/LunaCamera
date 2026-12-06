@@ -7,7 +7,6 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
-import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -25,6 +24,9 @@ object MediaSaver {
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
+    /**
+     * Zero-copy direct MediaStore photo save (eliminates temp cache file & second disk copy).
+     */
     fun savePhotoJpeg(
         context: Context,
         jpegBytes: ByteArray,
@@ -34,41 +36,38 @@ object MediaSaver {
         val fileName = "LUNA_${modeTag}_${timestamp()}.jpg"
         val resolver = context.contentResolver
 
-        // Write into temp file first to attach rich EXIF metadata cleanly
-        val tempFile = File(context.cacheDir, fileName)
-        try {
-            FileOutputStream(tempFile).use { it.write(jpegBytes) }
-            runCatching {
-                val exif = ExifInterface(tempFile.absolutePath)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Luna Camera ($colorProfileTag)")
-                exif.setAttribute(ExifInterface.TAG_USER_COMMENT, "Luna Camera - $modeTag - $colorProfileTag")
-                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                exif.saveAttributes()
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_DIR)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
+        }
 
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_DIR)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                FileOutputStream(pfd.fileDescriptor).use { out ->
+                    out.write(jpegBytes)
+                    out.flush()
+                }
+                runCatching {
+                    val exif = ExifInterface(pfd.fileDescriptor)
+                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Luna Camera ($colorProfileTag)")
+                    exif.setAttribute(ExifInterface.TAG_USER_COMMENT, "Luna Camera - $modeTag - $colorProfileTag")
+                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                    exif.saveAttributes()
                 }
             }
-
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                tempFile.inputStream().use { input -> input.copyTo(out) }
-            }
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                 resolver.update(uri, done, null, null)
             }
-            return uri
+            uri
         } catch (_: Exception) {
-            return null
-        } finally {
-            tempFile.delete()
+            runCatching { resolver.delete(uri, null, null) }
+            null
         }
     }
 

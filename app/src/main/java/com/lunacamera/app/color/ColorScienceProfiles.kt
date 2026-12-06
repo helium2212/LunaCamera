@@ -7,20 +7,23 @@ enum class PhotoColorStyle(val label: String, val badge: String) {
 }
 
 enum class VideoColorStyle(val label: String, val badge: String) {
-    INSTA360_LUNA_ULTRA_LEICA("Insta360 Luna Ultra (Leica Vivid)", "LUNA ULTRA LEICA"),
-    INSTA360_LUNA_PUREVIDEO("Insta360 Luna Ultra (PureVideo HDR)", "LUNA PUREVIDEO"),
-    INSTA360_LUNA_ILOG("Insta360 Luna Ultra (I-Log Flat)", "LUNA I-LOG")
+    INSTA360_LUNA_ULTRA_LEICA("Luna Ultra • Leica Vivid", "LEICA VIVID"),
+    INSTA360_LUNA_LEICA_NATURAL("Luna Ultra • Leica Natural", "LEICA NATURAL"),
+    INSTA360_LUNA_LEICA_CHROME("Luna Ultra • Leica Chrome", "LEICA CHROME"),
+    INSTA360_LUNA_PUREVIDEO("Luna Ultra • PureVideo HDR", "PUREVIDEO HDR"),
+    INSTA360_LUNA_ILOG("Luna Ultra • I-Log Flat", "LUNA I-LOG")
 }
 
 data class ShaderColorParams(
-    val modeId: Int,
+    val modeId: Int, // 0=Canon, 1=Leica Vivid/Natural, 2=PureVideo/Stage, 3=I-Log, 4=Leica Chrome
     val warmth: Float,
     val tintMagenta: Float,
     val contrast: Float,
     val saturation: Float,
     val shadowLift: Float,
     val highlightRollOff: Float,
-    val sharpenAmount: Float
+    val sharpenAmount: Float,
+    val cinemaScope235: Boolean = false
 )
 
 object ColorScienceProfiles {
@@ -29,7 +32,8 @@ object ColorScienceProfiles {
         style: PhotoColorStyle,
         deviceWarmthBias: Float,
         manualWbWarmthOffset: Float = 0f,
-        hdrActive: Boolean = false
+        hdrActive: Boolean = false,
+        shadowSliderOffset: Float = 0f
     ): ShaderColorParams {
         val base = when (style) {
             PhotoColorStyle.CANON_STANDARD -> ShaderColorParams(
@@ -63,11 +67,11 @@ object ColorScienceProfiles {
                 sharpenAmount = 0.10f
             )
         }
-        val hdrShadowBoost = if (hdrActive) 0.16f else 0f
+        val hdrShadowBoost = if (hdrActive) 0.14f else 0f
         val hdrHighlightBoost = if (hdrActive) 0.20f else 0f
         return base.copy(
             warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f),
-            shadowLift = (base.shadowLift + hdrShadowBoost).coerceAtMost(0.32f),
+            shadowLift = (base.shadowLift + hdrShadowBoost + shadowSliderOffset).coerceIn(-0.18f, 0.42f),
             highlightRollOff = (base.highlightRollOff + hdrHighlightBoost).coerceAtMost(0.45f)
         )
     }
@@ -76,28 +80,58 @@ object ColorScienceProfiles {
         style: VideoColorStyle,
         deviceShadowLift: Float,
         manualWbWarmthOffset: Float = 0f,
-        hdrActive: Boolean = false
+        hdrActive: Boolean = false,
+        stageModeActive: Boolean = false,
+        pureVideoModeActive: Boolean = false,
+        cinemaScope235: Boolean = false,
+        shadowSliderOffset: Float = 0f
     ): ShaderColorParams {
-        val base = when (style) {
+        val effectiveStyle = if (pureVideoModeActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) {
+            VideoColorStyle.INSTA360_LUNA_PUREVIDEO
+        } else {
+            style
+        }
+
+        val base = when (effectiveStyle) {
             VideoColorStyle.INSTA360_LUNA_ULTRA_LEICA -> ShaderColorParams(
                 modeId = 1,
                 warmth = 0.015f,
                 tintMagenta = -0.005f,
-                contrast = 1.11f,
-                saturation = 1.11f,
+                contrast = 1.12f,
+                saturation = 1.12f,
                 shadowLift = deviceShadowLift,
                 highlightRollOff = 0.24f,
                 sharpenAmount = 0.24f
             )
-            VideoColorStyle.INSTA360_LUNA_PUREVIDEO -> ShaderColorParams(
-                modeId = 2,
-                warmth = 0.025f,
-                tintMagenta = 0.004f,
-                contrast = 1.09f,
-                saturation = 1.14f,
-                shadowLift = (deviceShadowLift + 0.10f).coerceAtMost(0.34f),
+            VideoColorStyle.INSTA360_LUNA_LEICA_NATURAL -> ShaderColorParams(
+                modeId = 1,
+                warmth = 0.010f,
+                tintMagenta = 0.0f,
+                contrast = 1.05f,
+                saturation = 1.03f,
+                shadowLift = deviceShadowLift * 0.9f,
+                highlightRollOff = 0.22f,
+                sharpenAmount = 0.18f
+            )
+            VideoColorStyle.INSTA360_LUNA_LEICA_CHROME -> ShaderColorParams(
+                modeId = 4,
+                warmth = 0.028f,
+                tintMagenta = 0.006f,
+                contrast = 1.16f,
+                saturation = 0.93f,
+                shadowLift = deviceShadowLift * 0.65f,
                 highlightRollOff = 0.28f,
                 sharpenAmount = 0.20f
+            )
+            VideoColorStyle.INSTA360_LUNA_PUREVIDEO -> ShaderColorParams(
+                modeId = 2,
+                warmth = 0.022f,
+                tintMagenta = 0.004f,
+                contrast = 1.08f,
+                saturation = 1.12f,
+                shadowLift = (deviceShadowLift + 0.15f).coerceAtMost(0.38f),
+                highlightRollOff = 0.30f,
+                sharpenAmount = 0.18f
             )
             VideoColorStyle.INSTA360_LUNA_ILOG -> ShaderColorParams(
                 modeId = 3,
@@ -110,12 +144,17 @@ object ColorScienceProfiles {
                 sharpenAmount = 0.05f
             )
         }
-        val hdrShadowBoost = if (hdrActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) 0.10f else 0f
-        val hdrHighlightBoost = if (hdrActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) 0.12f else 0f
+
+        // Stage Mode protects blown-out concert spotlights & lifts dark crowd gently
+        val stageHighlightBoost = if (stageModeActive) 0.18f else 0f
+        val hdrShadowBoost = if (hdrActive && effectiveStyle != VideoColorStyle.INSTA360_LUNA_ILOG) 0.08f else 0f
+        val hdrHighlightBoost = if (hdrActive && effectiveStyle != VideoColorStyle.INSTA360_LUNA_ILOG) 0.12f else 0f
+
         return base.copy(
             warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f),
-            shadowLift = (base.shadowLift + hdrShadowBoost).coerceAtMost(0.38f),
-            highlightRollOff = (base.highlightRollOff + hdrHighlightBoost).coerceAtMost(0.48f)
+            shadowLift = (base.shadowLift + hdrShadowBoost + shadowSliderOffset).coerceIn(-0.15f, 0.48f),
+            highlightRollOff = (base.highlightRollOff + hdrHighlightBoost + stageHighlightBoost).coerceAtMost(0.55f),
+            cinemaScope235 = cinemaScope235
         )
     }
 }

@@ -72,6 +72,7 @@ class LunaCameraEngine(
     @Volatile
     private var deviceOrientationDeg: Int = 0
     private var currentVideoQuality: VideoQuality = VideoQuality.UHD_4K_30
+    private var currentVideoSubMode: LunaVideoSubMode = LunaVideoSubMode.STANDARD
     private var currentManual: ManualControlsState = ManualControlsState()
     private var currentSettings: CameraSettings = CameraSettings()
     private var currentZoomRatio: Float = 1.0f
@@ -85,6 +86,7 @@ class LunaCameraEngine(
     private val burstFrames = mutableListOf<ByteArray>()
     private var expectedBurstCount: Int = 1
     private var isCollectingBurst: Boolean = false
+    private var burstHasUnderexposedFrame: Boolean = false
     @Volatile
     private var lastAfState: Int = CameraMetadata.CONTROL_AF_STATE_INACTIVE
     @Volatile
@@ -135,6 +137,7 @@ class LunaCameraEngine(
 
     fun reconfigure(
         mode: CaptureMode,
+        videoSubMode: LunaVideoSubMode,
         frontCamera: Boolean,
         videoQuality: VideoQuality,
         manual: ManualControlsState,
@@ -146,6 +149,7 @@ class LunaCameraEngine(
             (mode == CaptureMode.VIDEO && videoQuality != currentVideoQuality)
 
         currentMode = mode
+        currentVideoSubMode = videoSubMode
         isFrontCamera = frontCamera
         currentVideoQuality = videoQuality
         currentManual = manual
@@ -256,7 +260,11 @@ class LunaCameraEngine(
                 style = currentSettings.videoColorStyle,
                 deviceShadowLift = profile.lunaUltraShadowLift,
                 manualWbWarmthOffset = wbOffset,
-                hdrActive = hdrActive
+                hdrActive = hdrActive,
+                stageModeActive = (currentVideoSubMode == LunaVideoSubMode.STAGE),
+                pureVideoModeActive = (currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO),
+                cinemaScope235 = (currentSettings.videoAspectRatio == VideoAspectRatio.CINEMA_235),
+                shadowSliderOffset = currentManual.shadowSliderBias * 0.45f
             )
         } else {
             val effectiveStyle = if (currentMode == CaptureMode.PORTRAIT) {
@@ -268,7 +276,8 @@ class LunaCameraEngine(
                 style = effectiveStyle,
                 deviceWarmthBias = profile.canonWarmthBias,
                 manualWbWarmthOffset = wbOffset,
-                hdrActive = hdrActive
+                hdrActive = hdrActive,
+                shadowSliderOffset = currentManual.shadowSliderBias * 0.45f
             )
         }
         glRenderer.updateColorParams(shaderParams)
@@ -363,21 +372,22 @@ class LunaCameraEngine(
                 buffer.get(bytes)
                 image.close()
 
-                var completedBurst: List<ByteArray>? = null
+                var completedBurst: Pair<List<ByteArray>, Boolean>? = null
                 synchronized(burstLock) {
                     if (isCollectingBurst) {
                         burstFrames.add(bytes)
                         if (burstFrames.size >= expectedBurstCount) {
-                            completedBurst = burstFrames.toList()
+                            completedBurst = burstFrames.toList() to burstHasUnderexposedFrame
                             burstFrames.clear()
                             isCollectingBurst = false
+                            burstHasUnderexposedFrame = false
                         }
                     } else {
-                        completedBurst = listOf(bytes)
+                        completedBurst = listOf(bytes) to false
                     }
                 }
-                completedBurst?.let { frames ->
-                    processAndSaveCapturedBurst(frames)
+                completedBurst?.let { (frames, hasHighlightFrame) ->
+                    processAndSaveCapturedBurst(frames, hasHighlightFrame)
                 }
             }, handler)
             imageReader = reader
@@ -692,18 +702,20 @@ class LunaCameraEngine(
             // Use 4-frame Multi-Frame Noise Reduction (MFNR) burst on 12MP/0.5x/Portrait/Bokeh
             // Use 1 frame on 64MP/50MP MAX or manual long-exposure (> 1/15s) to stay fast & RAM-safe
             val isLongExposure = (currentManual.shutterSpeedNs ?: 0L) > 66_000_000L
-            // 6-frame AE/AWB-locked aligned MFNR burst for 12MP Pixel-Binning, 0.5x, Portrait, Bokeh
-            // 2-frame burst for MAX full-res (or 1 frame if long exposure)
+            val isManualExp = currentManual.isoValue != null || currentManual.shutterSpeedNs != null
             val burstCount = when {
                 isLongExposure -> 1
                 currentMode == CaptureMode.FULL_RES_UNCROPPED -> 1
-                else -> 6
+                else -> 4
             }
+            // Google Pixel HDR+ Enhanced: 3 base frames (clean SNR) + 1 underexposed (-1.5 EV) highlight-recovery frame!
+            val usePixelHighlightBracket = (burstCount == 4 && currentManual.hdrMode == HdrMode.ON && !isManualExp)
 
             synchronized(burstLock) {
                 burstFrames.clear()
                 expectedBurstCount = burstCount
                 isCollectingBurst = burstCount > 1
+                burstHasUnderexposedFrame = usePixelHighlightBracket
             }
 
             val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -713,15 +725,32 @@ class LunaCameraEngine(
                 set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
             }
             applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
-            // Lock AE & AWB across all 6 burst frames so exposure & white balance stay identical during stacking
-            if (burstCount > 1 && currentManual.isoValue == null && currentManual.shutterSpeedNs == null) {
+            if (burstCount > 1 && !isManualExp) {
                 captureBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
                 captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
             }
-            val request = captureBuilder.build()
+            val baseRequest = captureBuilder.build()
 
             if (burstCount > 1) {
-                val requests = List(burstCount) { request }
+                val requests = if (usePixelHighlightBracket) {
+                    val evStep = topology.evStep.coerceAtLeast(0.1f)
+                    val dropSteps = (1.5f / evStep).toInt().coerceAtLeast(3)
+                    val underEv = (currentManual.evCompensationSteps - dropSteps)
+                        .coerceIn(topology.evRange.lower, topology.evRange.upper)
+                    val darkBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                        set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                        set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
+                    }
+                    applyHardwareAndManualParameters(darkBuilder, chars, isStillCapture = true)
+                    darkBuilder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                    darkBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    darkBuilder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, underEv)
+                    listOf(baseRequest, baseRequest, baseRequest, darkBuilder.build())
+                } else {
+                    List(burstCount) { baseRequest }
+                }
                 session.captureBurst(
                     requests,
                     object : CameraCaptureSession.CaptureCallback() {
@@ -737,7 +766,7 @@ class LunaCameraEngine(
                 )
             } else {
                 session.capture(
-                    request,
+                    baseRequest,
                     object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureCompleted(
                             session: CameraCaptureSession,
@@ -760,7 +789,7 @@ class LunaCameraEngine(
         }
     }
 
-    private fun processAndSaveCapturedBurst(frames: List<ByteArray>) {
+    private fun processAndSaveCapturedBurst(frames: List<ByteArray>, hasHighlightFrame: Boolean = false) {
         val mode = currentMode
         val front = isFrontCamera
         val settings = currentSettings
@@ -794,6 +823,8 @@ class LunaCameraEngine(
                         capturedIso = currentManual.isoValue ?: lastSensorIso,
                         enableSmartHdr = hdrMode != HdrMode.OFF,
                         hdrStrength = hdrStrength,
+                        shadowSliderBias = currentManual.shadowSliderBias,
+                        hasUnderexposedHighlightFrame = hasHighlightFrame,
                         targetStandard12Mp = (mode == CaptureMode.PHOTO_12MP && !front),
                         preserveUncroppedMaxRes = (mode == CaptureMode.FULL_RES_UNCROPPED),
                         applyPortraitEnhancement = (mode == CaptureMode.PORTRAIT),
@@ -837,42 +868,102 @@ class LunaCameraEngine(
     fun startVideoRecording() {
         if (isRecordingInternal) return
         val quality = currentVideoQuality
-        val target = MediaSaver.createVideoTarget(context, quality.label)
+        val subMode = currentVideoSubMode
+        val isTimeShift = (subMode == LunaVideoSubMode.TIMESHIFT)
+        val tag = if (isTimeShift) "TimeShift_${quality.label}" else "${subMode.name}_${quality.label}"
+        val target = MediaSaver.createVideoTarget(context, tag)
         if (target == null) {
             onStatusMessage?.invoke("Không thể tạo tệp video trong DCIM/LunaCamera")
             return
         }
 
-        try {
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val preferHevc = currentSettings.preferHevcVideo &&
+            (quality == VideoQuality.UHD_4K_30 || quality == VideoQuality.UHD_4K_60)
+
+        val startedRecorder = prepareAndStartRecorder(
+            target = target,
+            quality = quality,
+            subMode = subMode,
+            useHevc = preferHevc
+        ) ?: if (preferHevc) {
+            // Safe hardware fallback to H.264 if HEVC encoder rejects config on OriginOS 5 / Dimensity
+            prepareAndStartRecorder(
+                target = target,
+                quality = quality,
+                subMode = subMode,
+                useHevc = false
+            )
+        } else null
+
+        if (startedRecorder != null) {
+            mediaRecorder = startedRecorder
+            pendingVideoTarget = target
+            isRecordingInternal = true
+            onRecordingStateChanged?.invoke(true)
+            val modeBadge = if (subMode == LunaVideoSubMode.STANDARD) {
+                currentSettings.videoColorStyle.badge
+            } else {
+                subMode.badgeLabel
+            }
+            onStatusMessage?.invoke("Đang quay ${quality.label}fps • $modeBadge")
+        } else {
+            glRenderer.stopRecording()
+            MediaSaver.finalizeVideoTarget(context, target, keepFile = false)
+            isRecordingInternal = false
+            onRecordingStateChanged?.invoke(false)
+            onStatusMessage?.invoke("Không thể khởi động bộ mã hóa video (${quality.label})")
+        }
+    }
+
+    private fun prepareAndStartRecorder(
+        target: PendingVideoTarget,
+        quality: VideoQuality,
+        subMode: LunaVideoSubMode,
+        useHevc: Boolean
+    ): MediaRecorder? {
+        var recorder: MediaRecorder? = null
+        return try {
+            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(context)
             } else {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
 
+            val isTimeShift = (subMode == LunaVideoSubMode.TIMESHIFT)
             val bitrate = when (quality) {
                 VideoQuality.UHD_4K_60 -> profile.videoBitrate4k60
                 VideoQuality.UHD_4K_30 -> profile.videoBitrate4k30
                 VideoQuality.FHD_60 -> profile.videoBitrate1080p60
                 VideoQuality.FHD_30 -> profile.videoBitrate1080p30
             }
-
-            val useHevc = currentSettings.preferHevcVideo &&
-                (quality == VideoQuality.UHD_4K_30 || quality == VideoQuality.UHD_4K_60 || profile.preferHevcFor4k)
             val orientationHint = currentCharacteristics?.let { computeOutputOrientationDegrees(it) }
                 ?: if (isFrontCamera) 270 else 90
 
+            val audioSource = when {
+                subMode == LunaVideoSubMode.STAGE || currentSettings.videoAudioMode == VideoAudioMode.VOICE_ENHANCE ->
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION
+                currentSettings.videoAudioMode == VideoAudioMode.WIND_REDUCTION ->
+                    MediaRecorder.AudioSource.MIC
+                else ->
+                    MediaRecorder.AudioSource.CAMCORDER
+            }
+
             recorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                // TimeShift 5x Hyperlapse records smooth video-only track (just like Insta360 Luna Ultra TimeShift)
+                if (!isTimeShift) {
+                    setAudioSource(audioSource)
+                }
                 setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setOutputFile(target.pfd.fileDescriptor)
 
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioChannels(2)
-                setAudioSamplingRate(profile.audioSampleRateHz)
-                setAudioEncodingBitRate(currentSettings.audioBitrateKbps * 1000)
+                if (!isTimeShift) {
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioChannels(if (audioSource == MediaRecorder.AudioSource.CAMCORDER) 2 else 1)
+                    setAudioSamplingRate(profile.audioSampleRateHz)
+                    setAudioEncodingBitRate(currentSettings.audioBitrateKbps * 1000)
+                }
 
                 setVideoEncoder(
                     if (useHevc) MediaRecorder.VideoEncoder.HEVC
@@ -880,29 +971,30 @@ class LunaCameraEngine(
                 )
                 setVideoSize(quality.width, quality.height)
                 setOrientationHint(orientationHint)
-                setVideoFrameRate(quality.fps)
+                setVideoFrameRate(if (isTimeShift) 30 else quality.fps)
                 setVideoEncodingBitRate(bitrate)
                 prepare()
             }
 
-            val recSurface = recorder.surface
-            glRenderer.startRecordingToSurface(recSurface, quality.width, quality.height)
-            recorder.start()
+            // CRITICAL 2-PHASE START (Fixes frozen/static video bug on Pixel 7a & iQOO Z10x!):
+            // Phase 1: Attach EGLSurface to recorder WITHOUT pumping frames yet
+            val surfaceOk = glRenderer.prepareRecorderSurface(recorder.surface, quality.width, quality.height)
+            if (!surfaceOk) {
+                throw IllegalStateException("Failed to create EGLSurface for MediaRecorder")
+            }
 
-            mediaRecorder = recorder
-            pendingVideoTarget = target
-            isRecordingInternal = true
-            onRecordingStateChanged?.invoke(true)
-            onStatusMessage?.invoke("Đang quay ${quality.label}fps • ${currentSettings.videoColorStyle.badge}")
-        } catch (e: Exception) {
+            // Phase 2: Start MediaRecorder FIRST, THEN tell GL thread to begin pumping monotonic frames!
+            recorder.start()
+            glRenderer.beginRecordingFrames(
+                targetFps = if (isTimeShift) 30 else quality.fps,
+                speedMultiplier = if (isTimeShift) 5 else 1
+            )
+            recorder
+        } catch (_: Exception) {
             glRenderer.stopRecording()
-            runCatching { mediaRecorder?.release() }
-            mediaRecorder = null
-            MediaSaver.finalizeVideoTarget(context, target, keepFile = false)
-            pendingVideoTarget = null
-            isRecordingInternal = false
-            onRecordingStateChanged?.invoke(false)
-            onStatusMessage?.invoke("Lỗi quay video (${quality.label}): ${e.localizedMessage}")
+            runCatching { recorder?.reset() }
+            runCatching { recorder?.release() }
+            null
         }
     }
 
@@ -915,26 +1007,37 @@ class LunaCameraEngine(
         val target = pendingVideoTarget
         mediaRecorder = null
         pendingVideoTarget = null
-
-        var savedOk = false
-        try {
-            recorder?.stop()
-            savedOk = true
-        } catch (_: Exception) {
-            savedOk = false
-        } finally {
-            runCatching { recorder?.reset() }
-            runCatching { recorder?.release() }
+        val savedQualityLabel = currentVideoQuality.label
+        val savedBadge = if (currentVideoSubMode == LunaVideoSubMode.STANDARD) {
+            currentSettings.videoColorStyle.badge
+        } else {
+            currentVideoSubMode.badgeLabel
         }
 
-        if (target != null) {
-            MediaSaver.finalizeVideoTarget(context, target, keepFile = savedOk)
-            if (savedOk) {
-                onMediaSaved?.invoke(target.uri)
-                onStatusMessage?.invoke("Đã lưu video ${currentVideoQuality.label}fps (${currentSettings.videoColorStyle.badge})")
+        // Release UI immediately, finalize MP4 & MediaStore on background IO thread for instant response
+        onRecordingStateChanged?.invoke(false)
+        processingScope.launch(Dispatchers.IO) {
+            var savedOk = false
+            try {
+                recorder?.stop()
+                savedOk = true
+            } catch (_: Exception) {
+                savedOk = false
+            } finally {
+                runCatching { recorder?.reset() }
+                runCatching { recorder?.release() }
+            }
+
+            if (target != null) {
+                MediaSaver.finalizeVideoTarget(context, target, keepFile = savedOk)
+                if (savedOk) {
+                    onMediaSaved?.invoke(target.uri)
+                    onStatusMessage?.invoke("Đã lưu video ${savedQualityLabel}fps ($savedBadge)")
+                } else {
+                    onStatusMessage?.invoke("Video quá ngắn hoặc lỗi ghi tệp")
+                }
             }
         }
-        onRecordingStateChanged?.invoke(false)
     }
 
     fun getCurrentAudioAmplitudeNormalized(): Float {

@@ -5,35 +5,45 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-object LumiaColors {
+object PixelColors {
     val PureBlack = Color(0xFF000000)
-    val MetroSurface = Color(0xFF0B0E14)
-    val MetroGlass = Color(0xB8080A0F)
-    val MetroGlassHeavy = Color(0xE006080C)
-    val LumiaCyan = Color(0xFF00A8E8)
-    val LumiaAmber = Color(0xFFFFB300)
-    val CanonRed = Color(0xFFE53935)
-    val LeicaWhite = Color(0xFFF5F7FA)
-    val MutedText = Color(0xFF9EA7B3)
-    val SubtleStroke = Color(0x55FFFFFF)
-    val BrightStroke = Color(0xDDFFFFFF)
+    val DeckBackground = Color(0xFF0E1013)
+    val SurfaceContainer = Color(0xFF1C1E23)
+    val SurfaceContainerHigh = Color(0xFF282B32)
+    val PillGlass = Color(0xB814161A)
+    val PillGlassHeavy = Color(0xE816181D)
+    val PixelBlue = Color(0xFFA8C7FA)
+    val PixelBlueContainer = Color(0xFF0842A0)
+    val PixelAmber = Color(0xFFFDD663)
+    val CanonRed = Color(0xFFEA4335)
+    val OnSurface = Color(0xFFF1F3F4)
+    val MutedText = Color(0xFF9AA0A6)
+    val OutlineSubtle = Color(0x33FFFFFF)
 }
 
-private val LunaDarkScheme = darkColorScheme(
-    primary = LumiaColors.LumiaCyan,
-    secondary = LumiaColors.LumiaAmber,
-    tertiary = LumiaColors.CanonRed,
-    background = LumiaColors.PureBlack,
-    surface = LumiaColors.MetroSurface,
-    onPrimary = Color.Black,
-    onBackground = LumiaColors.LeicaWhite,
-    onSurface = LumiaColors.LeicaWhite
+// Keep alias so MainActivity compiles cleanly
+object LumiaColors {
+    val PureBlack = PixelColors.PureBlack
+    val LumiaCyan = PixelColors.PixelBlue
+    val MutedText = PixelColors.MutedText
+}
+
+private val PixelDarkScheme = darkColorScheme(
+    primary = PixelColors.PixelBlue,
+    secondary = PixelColors.PixelAmber,
+    tertiary = PixelColors.CanonRed,
+    background = PixelColors.PureBlack,
+    surface = PixelColors.DeckBackground,
+    surfaceVariant = PixelColors.SurfaceContainer,
+    onPrimary = Color(0xFF062E6F),
+    onBackground = PixelColors.OnSurface,
+    onSurface = PixelColors.OnSurface
 )
 
 @Composable
 fun LunaCameraTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = LunaDarkScheme,
+        colorScheme = PixelDarkScheme,
         content = content
     )
 }
