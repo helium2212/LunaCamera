@@ -124,7 +124,7 @@ object YuvSensorConverter {
         val uvPixStride = frame.uvPixelStride
 
         val outPixels = IntArray(w * h)
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->

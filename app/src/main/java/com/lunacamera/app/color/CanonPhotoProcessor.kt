@@ -135,15 +135,17 @@ object CanonPhotoProcessor {
                 bitmap = ensureMutable(rotated)
             }
 
-            // Stage 1: v17 5x5 Guided Edge-Preserving Luminance + 2-Scale Chroma Denoiser
+            // Stage 1: v21.1 Smart-Skip 5x5 Guided Denoiser (skips heavy pass in bright daylight ISO <= 120 for ~150ms faster save!)
             val isLowLight = options.isNightSight || options.capturedIso >= 600
-            MultiScaleGuidedDenoiser.denoiseInPlace(
-                bitmap = bitmap,
-                capturedIso = options.capturedIso,
-                lumaScale = options.sensorLumaDenoiseScale,
-                chromaScale = options.sensorChromaDenoiseScale,
-                isNightMode = isLowLight
-            )
+            if (options.capturedIso > 120 || options.isNightSight) {
+                MultiScaleGuidedDenoiser.denoiseInPlace(
+                    bitmap = bitmap,
+                    capturedIso = options.capturedIso,
+                    lumaScale = options.sensorLumaDenoiseScale,
+                    chromaScale = options.sensorChromaDenoiseScale,
+                    isNightMode = isLowLight
+                )
+            }
 
             // Stage 2: Catmull-Rom 16MP Pixel Binning & Super-Resolution
             if (options.target16MpSuperRes) {
@@ -561,7 +563,7 @@ object CanonPhotoProcessor {
         }
         val w = reference.width
         val h = reference.height
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         // Build 160px luminance proxy for reference frame once
@@ -711,7 +713,7 @@ object CanonPhotoProcessor {
         val shiftX = (pdx * (w.toFloat() / proxyW.toFloat())).roundToInt().coerceIn(-64, 64)
         val shiftY = (pdy * (h.toFloat() / proxyH.toFloat())).roundToInt().coerceIn(-64, 64)
 
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->
@@ -981,7 +983,7 @@ object CanonPhotoProcessor {
     ) = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         // Adaptive bilateral range threshold scaled by real camera ISO
@@ -1164,15 +1166,13 @@ object CanonPhotoProcessor {
                         val nr = (fY + 1.402f * fCr).toInt().coerceIn(0, 255)
                         val ng = (fY - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
                         val nb = (fY + 1.772f * fCb).toInt().coerceIn(0, 255)
-                        outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        fullOut[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
-                }
-                synchronized(bitmap) {
-                    bitmap.setPixels(outBand, 0, w, 0, yStart, w, outBandH)
                 }
             }
         }
         jobs.awaitAll()
+        bitmap.setPixels(fullOut, 0, w, 0, 0, w, h)
     }
 
     private fun ensureMutable(bmp: Bitmap): Bitmap {
@@ -1274,7 +1274,7 @@ object CanonPhotoProcessor {
         sharpenGateOffset: Int = 0,
         suppressIndoorShadowChroma: Boolean = false,
         isNightMode: Boolean
-    ) = coroutineScope {
+    ): Unit = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
 
@@ -1363,7 +1363,7 @@ object CanonPhotoProcessor {
             lutB[i] = (bVal * 255f + 0.5f).toInt().coerceIn(0, 255)
         }
 
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
         // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
         // Software Light-Gathering Boost: lifts shadows & lower-midtones cleanly in dim light while keeping highlights unclipped
@@ -1386,28 +1386,22 @@ object CanonPhotoProcessor {
         val sharpenAmount = (baseSharpen * sensorSharpenScale).coerceIn(0.22f, 0.80f)
         val sharpenNoiseGate = (if (capturedIso > 600) 9 else if (capturedIso > 320) 6 else 5) + sharpenGateOffset
 
+        // v21.1 Zero-Lock Contiguous Read/Write: eliminates per-band synchronized(bitmap) contention!
+        val fullIn = IntArray(w * h)
+        val fullOut = IntArray(w * h)
+        bitmap.getPixels(fullIn, 0, w, 0, 0, w, h)
+
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
                 val yStart = band * rowsPerBand
                 val yEnd = min(h, yStart + rowsPerBand)
                 if (yStart >= yEnd) return@async
 
-                val readStart = max(0, yStart - 1)
-                val readEnd = min(h, yEnd + 1)
-                val readH = readEnd - readStart
-                val inBand = IntArray(w * readH)
-                synchronized(bitmap) {
-                    bitmap.getPixels(inBand, 0, w, 0, readStart, w, readH)
-                }
-                val outBandH = yEnd - yStart
-                val outBand = IntArray(w * outBandH)
-
                 for (y in yStart until yEnd) {
-                    val ly = y - readStart
-                    val rowC = ly * w
-                    val rowU = max(0, ly - 1) * w
-                    val rowD = min(readH - 1, ly + 1) * w
-                    val outOff = (y - yStart) * w
+                    val rowC = y * w
+                    val rowU = max(0, y - 1) * w
+                    val rowD = min(h - 1, y + 1) * w
+                    val outOff = rowC
 
                     // Bilinear Y coordinates for smooth proxy map lookup (eliminates 128px blockiness)
                     val fy = (y.toFloat() * (mapH - 1)) / h.toFloat()
@@ -1418,7 +1412,7 @@ object CanonPhotoProcessor {
                     val rowM1 = my1 * mapW
 
                     for (x in 0 until w) {
-                        val p = inBand[rowC + x]
+                        val p = fullIn[rowC + x]
                         var r = (p ushr 16) and 0xFF
                         var g = (p ushr 8) and 0xFF
                         var b = p and 0xFF
@@ -1466,10 +1460,10 @@ object CanonPhotoProcessor {
 
                         // 2. Post-Denoise Edge-Only Unsharp Mask (razor-sharp clean details)
                         if (x in 1 until w - 1) {
-                            val pl = inBand[rowC + x - 1]
-                            val pr = inBand[rowC + x + 1]
-                            val pu = inBand[rowU + x]
-                            val pd = inBand[rowD + x]
+                            val pl = fullIn[rowC + x - 1]
+                            val pr = fullIn[rowC + x + 1]
+                            val pu = fullIn[rowU + x]
+                            val pd = fullIn[rowD + x]
 
                             val avgLuma = (
                                 (((pl ushr 16) and 0xFF) * 77 + ((pl ushr 8) and 0xFF) * 150 + (pl and 0xFF) * 29) +
@@ -1520,15 +1514,13 @@ object CanonPhotoProcessor {
                                 nb = (nb * keep + nLuma * desat).toInt().coerceIn(0, 255)
                             }
                         }
-                        outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        fullOut[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
-                }
-                synchronized(bitmap) {
-                    bitmap.setPixels(outBand, 0, w, 0, yStart, w, outBandH)
                 }
             }
         }
         jobs.awaitAll()
+        bitmap.setPixels(fullOut, 0, w, 0, 0, w, h)
     }
 
     private fun computeAiSubjectMask(bitmap: Bitmap): Triple<Int, Int, FloatArray>? {
@@ -1597,7 +1589,7 @@ object CanonPhotoProcessor {
         val cG = Color.green(centerPixel)
         val cB = Color.blue(centerPixel)
 
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->

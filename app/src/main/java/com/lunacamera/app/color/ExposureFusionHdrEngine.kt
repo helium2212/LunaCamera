@@ -79,7 +79,7 @@ object ExposureFusionHdrEngine {
     suspend fun fuseHighlightsPyramidBitmapInPlace(
         base: Bitmap,
         dark: Bitmap
-    ) = coroutineScope {
+    ): Unit = coroutineScope {
         val w = base.width
         val h = base.height
 
@@ -119,8 +119,13 @@ object ExposureFusionHdrEngine {
         // Two-pass separable Gaussian-like smooth on weight map -> seamless multi-scale transition!
         val smoothMask = blurFloatMask(blurFloatMask(rawMask, maskW, maskH, 2), maskW, maskH, 2)
 
-        // 3. Parallel Pyramid Blend across all 8 CPU cores
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        // 3. Zero-Lock Parallel Pyramid Blend across 6 balanced cores (faster HDR save, zero contention)
+        val basePixels = IntArray(w * h)
+        val darkPixels = IntArray(w * h)
+        base.getPixels(basePixels, 0, w, 0, 0, w, h)
+        dark.getPixels(darkPixels, 0, w, 0, 0, w, h)
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->
@@ -129,32 +134,19 @@ object ExposureFusionHdrEngine {
                 val yEnd = min(h, yStart + rowsPerBand)
                 if (yStart >= yEnd) return@async
 
-                val bandH = yEnd - yStart
-                val baseBand = IntArray(w * bandH)
-                synchronized(base) {
-                    base.getPixels(baseBand, 0, w, 0, yStart, w, bandH)
-                }
-                val darkYMin = (yStart + shiftY).coerceIn(0, h - 1)
-                val darkYMax = (yEnd + shiftY).coerceIn(darkYMin + 1, h)
-                val darkBandH = darkYMax - darkYMin
-                val darkBand = IntArray(w * darkBandH)
-                synchronized(dark) {
-                    dark.getPixels(darkBand, 0, w, 0, darkYMin, w, darkBandH)
-                }
-
                 val xMin = max(0, -shiftX)
                 val xMax = min(w - 1, w - 1 - shiftX)
 
                 for (y in yStart until yEnd) {
                     val dy = y + shiftY
-                    if (dy < darkYMin || dy >= darkYMax) continue
-                    val bOff = (y - yStart) * w
-                    val dOff = (dy - darkYMin) * w + shiftX
+                    if (dy < 0 || dy >= h) continue
+                    val bOff = y * w
+                    val dOff = dy * w + shiftX
                     val my = (y * (maskH - 1)) / h
                     val mRow = my * maskW
 
                     for (x in xMin..xMax) {
-                        val bp = baseBand[bOff + x]
+                        val bp = basePixels[bOff + x]
                         val br = (bp ushr 16) and 0xFF
                         val bg = (bp ushr 8) and 0xFF
                         val bb = bp and 0xFF
@@ -166,29 +158,25 @@ object ExposureFusionHdrEngine {
 
                         val fineT = ((maxCh - 192f) / 63f).coerceIn(0f, 1f)
                         val fineW = fineT * fineT * (3f - 2f * fineT)
-                        // Strictly gate by fineW so dark edges next to bright highlights NEVER receive dark halos!
                         val wDark = ((coarseW * 0.45f + fineW * 0.55f) * fineW * 0.68f).coerceIn(0f, 0.70f)
                         if (wDark <= 0.01f) continue
 
-                        val dp = darkBand[dOff + x]
+                        val dp = darkPixels[dOff + x]
                         val dr = (dp ushr 16) and 0xFF
                         val dg = (dp ushr 8) and 0xFF
                         val db = dp and 0xFF
 
                         val wBase = 1f - wDark
-                        // Slight luminous lift (+16%) on dark frame keeps clouds/windows crisp white, not muddy grey
                         val nr = (br * wBase + min(255f, dr * 1.16f) * wDark).toInt().coerceIn(0, 255)
                         val ng = (bg * wBase + min(255f, dg * 1.16f) * wDark).toInt().coerceIn(0, 255)
                         val nb = (bb * wBase + min(255f, db * 1.16f) * wDark).toInt().coerceIn(0, 255)
-                        baseBand[bOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        basePixels[bOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
-                }
-                synchronized(base) {
-                    base.setPixels(baseBand, 0, w, 0, yStart, w, bandH)
                 }
             }
         }
         jobs.awaitAll()
+        base.setPixels(basePixels, 0, w, 0, 0, w, h)
     }
 
     private fun extractLumaProxy(bmp: Bitmap, pw: Int, ph: Int): IntArray {

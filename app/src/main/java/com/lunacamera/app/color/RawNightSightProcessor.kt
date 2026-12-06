@@ -77,7 +77,7 @@ object RawNightSightProcessor {
             val rejectCeil = whiteSpan * 0.115f
             val falloffSpan = (rejectCeil - noiseFloor).coerceAtLeast(1f)
 
-            val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+            val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
             val rowsPerBand = ((h / 2) + cores - 1) / cores * 2 // even rows per band
 
             var mergedWeight = 1.0f
@@ -171,7 +171,7 @@ object RawNightSightProcessor {
 
         // 3. Parallel 8-core Bayer Demosaic + Hardware WB + Linear-to-sRGB Filmic LUT
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         // Determine CFA cell color offsets: 0=R, 1=G, 2=B for (y&1, x&1)

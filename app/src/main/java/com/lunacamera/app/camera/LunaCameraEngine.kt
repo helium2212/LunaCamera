@@ -1365,7 +1365,7 @@ class LunaCameraEngine(
                         mirrorHorizontal = (front && settings.mirrorFrontPhoto),
                         focusPointNormalizedX = fx,
                         focusPointNormalizedY = fy,
-                        jpegQuality = 93
+                        jpegQuality = 92
                     )
                 )
 
@@ -1375,7 +1375,7 @@ class LunaCameraEngine(
                             MediaSaver.saveBitmapDirect(
                                 context = context,
                                 bitmap = finalBitmap,
-                                jpegQuality = 93,
+                                jpegQuality = 92,
                                 modeTag = mode.name,
                                 colorProfileTag = "${effectiveStyle.badge}$hdrSuffix • YUV"
                             )

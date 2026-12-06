@@ -53,7 +53,7 @@ object MultiScaleGuidedDenoiser {
         val chromaEdgeThresh = (18f + (effIso / 40f) * chromaScale).coerceIn(18f, 52f)
         val runCoarseChroma = (effIso >= 160 || isNightMode)
 
-        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
         val rowsPerBand = (h + cores - 1) / cores
 
         // v16.0 Zero-Lock Architecture: 1 contiguous read & 1 contiguous write -> all 8 CPU cores run 100% lock-free!
