@@ -56,20 +56,22 @@ object MultiScaleGuidedDenoiser {
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
         val rowsPerBand = (h + cores - 1) / cores
 
+        // v16.0 Zero-Lock Architecture: 1 contiguous read & 1 contiguous write -> all 8 CPU cores run 100% lock-free!
+        val fullPixels = IntArray(w * h)
+        bitmap.getPixels(fullPixels, 0, w, 0, 0, w, h)
+        val outPixels = IntArray(w * h)
+
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
                 val yStart = band * rowsPerBand
                 val yEnd = min(h, yStart + rowsPerBand)
                 if (yStart >= yEnd) return@async
 
-                // 2-row halo for 3x3 Guided Y + 2-scale Chroma pass
                 val readStart = max(0, yStart - 2)
                 val readEnd = min(h, yEnd + 2)
                 val readH = readEnd - readStart
                 val srcBand = IntArray(w * readH)
-                synchronized(bitmap) {
-                    bitmap.getPixels(srcBand, 0, w, 0, readStart, w, readH)
-                }
+                System.arraycopy(fullPixels, readStart * w, srcBand, 0, w * readH)
 
                 val total = w * readH
                 val yPlane = FloatArray(total)
@@ -228,12 +230,11 @@ object MultiScaleGuidedDenoiser {
                         outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
 
-                    synchronized(bitmap) {
-                        bitmap.setPixels(outBand, 0, w, 0, yStart, w, outBandH)
-                    }
                 }
+                System.arraycopy(outBand, 0, outPixels, yStart * w, w * outBandH)
             }
         }
         jobs.awaitAll()
+        bitmap.setPixels(outPixels, 0, w, 0, 0, w, h)
     }
 }

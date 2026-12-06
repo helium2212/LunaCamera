@@ -80,15 +80,31 @@ object CanonPhotoProcessor {
         Segmentation.getClient(opts)
     }
 
-    suspend fun processBurst(frames: List<ByteArray>, options: ProcessOptions): ByteArray {
-        if (frames.isEmpty()) return ByteArray(0)
+    /**
+     * v16.0 Zero-Intermediate-Copy entry point: returns the finished Bitmap so MediaSaver can
+     * stream-compress directly into MediaStore (UFS 3.1) without allocating a second JPEG buffer!
+     */
+    suspend fun processBurstToBitmap(frames: List<ByteArray>, options: ProcessOptions): Bitmap? {
+        if (frames.isEmpty()) return null
         return try {
-            processBurstInternal(frames, options)
+            processBurstToBitmapInternal(frames, options)
         } catch (_: OutOfMemoryError) {
             System.gc()
-            frames.first()
+            null
         } catch (_: Exception) {
-            frames.first()
+            null
+        }
+    }
+
+    suspend fun processBurst(frames: List<ByteArray>, options: ProcessOptions): ByteArray {
+        if (frames.isEmpty()) return ByteArray(0)
+        val bmp = processBurstToBitmap(frames, options) ?: return frames.first()
+        return try {
+            val out = ByteArrayOutputStream(frames.first().size.coerceAtLeast(65536))
+            bmp.compress(Bitmap.CompressFormat.JPEG, options.jpegQuality, out)
+            out.toByteArray()
+        } finally {
+            bmp.recycle()
         }
     }
 
@@ -96,7 +112,98 @@ object CanonPhotoProcessor {
         return processBurst(listOf(rawJpegBytes), options)
     }
 
-    private suspend fun processBurstInternal(frames: List<ByteArray>, options: ProcessOptions): ByteArray {
+    /**
+     * Finishes a pre-merged, demosaiced linear RAW Night Sight bitmap through the full
+     * v14/v15 Canon Color Science + MultiScaleGuidedDenoiser + Smart AWB + 16MP SuperRes pipeline.
+     */
+    suspend fun finishPreMergedNightBitmapToBitmap(
+        rawBitmap: Bitmap,
+        sensorOrientationDeg: Int,
+        options: ProcessOptions
+    ): Bitmap? {
+        return try {
+            var bitmap = rawBitmap
+            val matrix = Matrix()
+            val rot = ((sensorOrientationDeg % 360) + 360) % 360
+            if (rot != 0) matrix.postRotate(rot.toFloat())
+            if (options.mirrorHorizontal) matrix.postScale(-1f, 1f)
+            if (!matrix.isIdentity) {
+                val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                if (rotated !== bitmap) bitmap.recycle()
+                bitmap = ensureMutable(rotated)
+            } else {
+                bitmap = ensureMutable(bitmap)
+            }
+
+            // Stage 1: Multi-Scale Guided Edge-Preserving Denoise (gentle on already-stacked linear RAW!)
+            MultiScaleGuidedDenoiser.denoiseInPlace(
+                bitmap = bitmap,
+                capturedIso = (options.capturedIso * 0.65f).toInt().coerceAtLeast(180),
+                lumaScale = options.sensorLumaDenoiseScale * 0.80f,
+                chromaScale = options.sensorChromaDenoiseScale * 1.10f,
+                isNightMode = true
+            )
+
+            // Stage 2: 16MP SuperRes alignment if needed
+            if (options.target16MpSuperRes) {
+                val pixels = bitmap.width.toLong() * bitmap.height.toLong()
+                if (pixels > 16_800_000L || pixels in 10_500_000L..15_400_000L) {
+                    val scale = sqrt(16_000_000.0 / pixels.toDouble())
+                    val tw = (bitmap.width * scale).roundToInt().coerceAtLeast(1200)
+                    val th = (bitmap.height * scale).roundToInt().coerceAtLeast(1200)
+                    val resampled = fastNativePixelBin12Mp(bitmap, tw, th)
+                    if (resampled !== bitmap) {
+                        bitmap.recycle()
+                        bitmap = resampled
+                    }
+                }
+            }
+
+            // Stage 3: Smart AWB + Native Canon Color Matrix
+            val awbGains = if (options.isAutoWb) {
+                SmartAwbEngine.estimateRefinementGains(
+                    bitmap = bitmap,
+                    isPortraitMode = options.applyPortraitEnhancement,
+                    isIqooMediaTek = options.isIqooMediaTek
+                )
+            } else {
+                AwbGains(1.0f, 1.0f, 1.0f)
+            }
+            applyNativeCanonMatrixInPlace(
+                bitmap = bitmap,
+                style = options.style,
+                warmthBias = options.deviceWarmthBias,
+                wbOffset = options.manualWbWarmthOffset,
+                awbGains = awbGains,
+                portraitBoost = options.applyPortraitEnhancement
+            )
+
+            // Stage 4: Crystal Clarity + Balanced Night Tone Mapping + CAS Sharpening
+            val effHdr = if (options.enableSmartHdr) {
+                ExposureFusionHdrEngine.analyzeSceneDynamicRange(bitmap, options.hdrStrength).adaptiveHdrStrength
+            } else 0.0f
+            applyParallelCrystalClarityHdrAndSharpen(
+                bitmap = bitmap,
+                style = options.style,
+                capturedIso = options.capturedIso,
+                portraitBoost = options.applyPortraitEnhancement,
+                enableSmartHdr = options.enableSmartHdr,
+                hdrStrength = effHdr,
+                shadowSliderBias = options.shadowSliderBias,
+                sensorSharpenScale = options.sensorSharpenScale,
+                sensorClarityScale = options.sensorClarityScale,
+                sensorDehazeScale = options.sensorDehazeScale,
+                isNightMode = true
+            )
+
+            bitmap
+        } catch (_: Throwable) {
+            runCatching { rawBitmap.recycle() }
+            null
+        }
+    }
+
+    private suspend fun processBurstToBitmapInternal(frames: List<ByteArray>, options: ProcessOptions): Bitmap? {
         // Separate optional underexposed (-1.5/-1.75 EV) highlight frame from base burst frames
         val baseCandidates = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
             frames.dropLast(1)
@@ -129,11 +236,11 @@ object CanonPhotoProcessor {
             inMutable = true
         }
         var bitmap = BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size, decodeOpts)
-            ?: return baseBytes
+            ?: return null
 
         // Stage 0B: Tight Edge-Safe MFNR Merge on OIS sensors OR Night Sight low-light bursts
         if (baseExtraFrames.isNotEmpty()) {
-            alignAndMergeBurstFramesInPlace(bitmap, baseExtraFrames, options.capturedIso)
+            alignAndMergeBurstFramesInPlace(bitmap, baseExtraFrames, options.capturedIso, options.isNightSight)
         }
 
         // Stage 0C: Pixel HDR+ Exposure Fusion (blends unclipped highlights from underexposed frame)
@@ -224,10 +331,7 @@ object CanonPhotoProcessor {
             )
         }
 
-        val out = ByteArrayOutputStream(baseBytes.size.coerceAtLeast(65536))
-        bitmap.compress(Bitmap.CompressFormat.JPEG, options.jpegQuality, out)
-        bitmap.recycle()
-        return out.toByteArray()
+        return bitmap
     }
 
     /**
@@ -287,8 +391,15 @@ object CanonPhotoProcessor {
     private suspend fun alignAndMergeBurstFramesInPlace(
         reference: Bitmap,
         extraFrames: List<ByteArray>,
-        capturedIso: Int
+        capturedIso: Int,
+        linearNightStacking: Boolean = false
     ) = coroutineScope {
+        // Precompute sRGB <-> Linear-Light LUTs for true photon-space accumulation on non-RAW Night Sight (iQOO Z10x!)
+        val toLinLut = FloatArray(256) { i -> (i / 255f).pow(2.2f) }
+        val toSrgbLut = IntArray(4096) { i ->
+            val v = (i / 4095f).pow(1f / 2.2f)
+            (v * 255f + 0.5f).toInt().coerceIn(0, 255)
+        }
         val w = reference.width
         val h = reference.height
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
@@ -373,10 +484,21 @@ object CanonPhotoProcessor {
                             if (diff < rejectCeil) {
                                 val wAlt = if (diff <= noiseFloor) 1.0f else (rejectCeil - diff) / falloffSpan
                                 val invSum = 1f / (baseWeight + wAlt)
-                                val nr = ((rr * baseWeight + ar * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
-                                val ng = ((rg * baseWeight + ag * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
-                                val nb = ((rb * baseWeight + ab * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
-                                refBand[refOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                                if (linearNightStacking) {
+                                    // Accumulate in linear photon space (x^2.2) -> preserves clean shadow detail!
+                                    val lr = ((toLinLut[rr] * baseWeight + toLinLut[ar] * wAlt) * invSum).coerceIn(0f, 1f)
+                                    val lg = ((toLinLut[rg] * baseWeight + toLinLut[ag] * wAlt) * invSum).coerceIn(0f, 1f)
+                                    val lb = ((toLinLut[rb] * baseWeight + toLinLut[ab] * wAlt) * invSum).coerceIn(0f, 1f)
+                                    val nr = toSrgbLut[(lr * 4095f).toInt()]
+                                    val ng = toSrgbLut[(lg * 4095f).toInt()]
+                                    val nb = toSrgbLut[(lb * 4095f).toInt()]
+                                    refBand[refOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                                } else {
+                                    val nr = ((rr * baseWeight + ar * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
+                                    val ng = ((rg * baseWeight + ag * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
+                                    val nb = ((rb * baseWeight + ab * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
+                                    refBand[refOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                                }
                             }
                         }
                     }

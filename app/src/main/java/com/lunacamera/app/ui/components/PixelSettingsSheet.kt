@@ -130,7 +130,7 @@ fun PixelSettingsSheet(
                         fontSize = 12.sp
                     )
                     Text(
-                        text = "Pipeline: Pixel HDR+ Exposure Fusion × Canon DIGIC X",
+                        text = "Night Engine: ${if (it.supportsRawSensor) "RAW10/12 Tuyến tính" else "Linear 6-Frame Long-Exp"} • GPU 3DNR${if (it.supportsLowLightBoostApi35) " • LowLight API35" else ""}",
                         color = PixelColors.PixelAmber,
                         fontSize = 11.5.sp
                     )

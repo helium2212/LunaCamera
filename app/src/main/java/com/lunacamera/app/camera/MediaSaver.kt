@@ -2,13 +2,13 @@ package com.lunacamera.app.camera
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import java.io.BufferedOutputStream
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,16 +21,19 @@ data class PendingVideoTarget(
 object MediaSaver {
 
     private const val RELATIVE_DIR = "DCIM/LunaCamera"
+    private const val IO_BUFFER_BYTES = 262_144 // 256KB aligned for UFS 3.1 flash
 
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
     /**
-     * Zero-copy direct MediaStore photo save (eliminates temp cache file & second disk copy).
+     * Ultra-fast Zero-Intermediate-Buffer Bitmap -> MediaStore direct JPEG save.
+     * Fixes Android 14/15 & OriginOS 5 FUSE FileDescriptor close bug that caused save failures!
      */
-    fun savePhotoJpeg(
+    fun saveBitmapDirect(
         context: Context,
-        jpegBytes: ByteArray,
+        bitmap: Bitmap,
+        jpegQuality: Int,
         modeTag: String,
         colorProfileTag: String
     ): Uri? {
@@ -48,12 +51,17 @@ object MediaSaver {
 
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
-            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                BufferedOutputStream(FileOutputStream(pfd.fileDescriptor), 131072).use { out ->
-                    out.write(jpegBytes)
-                    out.flush()
-                }
-                runCatching {
+            val outStream = resolver.openOutputStream(uri, "w")
+                ?: throw IllegalStateException("Cannot open MediaStore output stream")
+            BufferedOutputStream(outStream, IO_BUFFER_BYTES).use { bos ->
+                val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(75, 100), bos)
+                if (!ok) throw IllegalStateException("Bitmap.compress returned false")
+                bos.flush()
+            }
+
+            // Safely attach EXIF on a fresh descriptor AFTER stream is closed; never fail photo save if EXIF throws!
+            runCatching {
+                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                     val exif = ExifInterface(pfd.fileDescriptor)
                     exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Luna Camera ($colorProfileTag)")
                     exif.setAttribute(ExifInterface.TAG_USER_COMMENT, "Luna Camera - $modeTag - $colorProfileTag")
@@ -61,6 +69,59 @@ object MediaSaver {
                     exif.saveAttributes()
                 }
             }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            }
+            uri
+        } catch (_: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            null
+        }
+    }
+
+    /**
+     * Rock-solid direct ByteArray -> MediaStore JPEG save (used for fallback / raw bytes).
+     */
+    fun savePhotoJpeg(
+        context: Context,
+        jpegBytes: ByteArray,
+        modeTag: String,
+        colorProfileTag: String
+    ): Uri? {
+        if (jpegBytes.isEmpty()) return null
+        val fileName = "LUNA_${modeTag}_${timestamp()}.jpg"
+        val resolver = context.contentResolver
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_DIR)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            val outStream = resolver.openOutputStream(uri, "w")
+                ?: throw IllegalStateException("Cannot open MediaStore output stream")
+            BufferedOutputStream(outStream, IO_BUFFER_BYTES).use { bos ->
+                bos.write(jpegBytes)
+                bos.flush()
+            }
+
+            runCatching {
+                resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                    val exif = ExifInterface(pfd.fileDescriptor)
+                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Luna Camera ($colorProfileTag)")
+                    exif.setAttribute(ExifInterface.TAG_USER_COMMENT, "Luna Camera - $modeTag - $colorProfileTag")
+                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                    exif.saveAttributes()
+                }
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                 resolver.update(uri, done, null, null)

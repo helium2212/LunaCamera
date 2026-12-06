@@ -24,7 +24,8 @@ data class ShaderColorParams(
     val highlightRollOff: Float,
     val sharpenAmount: Float,
     val cinemaScope235: Boolean = false,
-    val videoDenoiseStrength: Float = 0.0f
+    val videoDenoiseStrength: Float = 0.0f,
+    val temporal3dnrStrength: Float = 0.0f
 )
 
 object ColorScienceProfiles {
@@ -88,7 +89,8 @@ object ColorScienceProfiles {
         shadowSliderOffset: Float = 0f,
         sensorCasScale: Float = 1.0f,
         sensorHighlightRollBoost: Float = 0.0f,
-        videoDenoiseStrength: Float = 0.0f
+        videoDenoiseStrength: Float = 0.0f,
+        temporal3dnrStrength: Float = 0.0f
     ): ShaderColorParams {
         val effectiveStyle = if (pureVideoModeActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) {
             VideoColorStyle.INSTA360_LUNA_PUREVIDEO
@@ -160,7 +162,8 @@ object ColorScienceProfiles {
             highlightRollOff = (base.highlightRollOff + hdrHighlightBoost + stageHighlightBoost + sensorHighlightRollBoost).coerceAtMost(0.60f),
             sharpenAmount = (base.sharpenAmount * sensorCasScale).coerceIn(0.05f, 0.85f),
             cinemaScope235 = cinemaScope235,
-            videoDenoiseStrength = (videoDenoiseStrength + (if (pureVideoModeActive) 0.45f else 0f)).coerceIn(0f, 0.85f)
+            videoDenoiseStrength = (videoDenoiseStrength + (if (pureVideoModeActive) 0.45f else 0f)).coerceIn(0f, 0.85f),
+            temporal3dnrStrength = (temporal3dnrStrength + (if (pureVideoModeActive) 0.65f else 0f)).coerceIn(0f, 0.78f)
         )
     }
 }

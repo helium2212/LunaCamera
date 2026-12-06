@@ -33,7 +33,13 @@ data class ResolvedCameraTopology(
     val exposureTimeRangeNs: Range<Long>,
     val minFocusDistance: Float,
     val evRange: Range<Int>,
-    val evStep: Float
+    val evStep: Float,
+    val supportsRawSensor: Boolean,
+    val mainRawSensorSize: Size?,
+    val supportsLowLightBoostApi35: Boolean,
+    val postRawSensitivityBoostRange: Range<Int>?,
+    val sensorWhiteLevel: Int,
+    val sensorCfaPattern: Int
 )
 
 object CameraDeviceResolver {
@@ -128,6 +134,26 @@ object CameraDeviceResolver {
         val focalLen = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
         val widestAperture = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.minOrNull() ?: 1.8f
 
+        // Deepest Hardware Probing (v15.0): RAW_SENSOR, Low-Light Boost API 35, Post-RAW Sensitivity Boost
+        val mainCaps = mainChars?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val hasRawCap = mainCaps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        val mainMap = mainChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val rawSizes = if (hasRawCap) mainMap?.getOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray() else emptyArray()
+        val bestRawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val supportsRaw = hasRawCap && bestRawSize != null
+
+        val aeModes = mainChars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: IntArray(0)
+        val supportsLowLightBoost = if (Build.VERSION.SDK_INT >= 35) {
+            aeModes.contains(CameraMetadata.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY)
+        } else {
+            false
+        }
+
+        val postRawBoostRange = mainChars?.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+        val whiteLevel = mainChars?.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
+        val cfaPattern = mainChars?.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+
         return ResolvedCameraTopology(
             mainBackCameraId = mainBackId,
             ultraWideCameraId = if (effectiveHasUltraWide) bestUltraWideId else null,
@@ -150,7 +176,13 @@ object CameraDeviceResolver {
             exposureTimeRangeNs = expRange,
             minFocusDistance = minFocus,
             evRange = evRange,
-            evStep = evStep
+            evStep = evStep,
+            supportsRawSensor = supportsRaw,
+            mainRawSensorSize = bestRawSize,
+            supportsLowLightBoostApi35 = supportsLowLightBoost,
+            postRawSensitivityBoostRange = postRawBoostRange,
+            sensorWhiteLevel = whiteLevel,
+            sensorCfaPattern = cfaPattern
         )
     }
 
