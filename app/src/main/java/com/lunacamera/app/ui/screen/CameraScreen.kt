@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lunacamera.app.R
 import com.lunacamera.app.camera.CameraViewModel
+import com.lunacamera.app.camera.GalleryLauncher
 import com.lunacamera.app.camera.CaptureMode
 import com.lunacamera.app.camera.LunaVideoSubMode
 import com.lunacamera.app.camera.VideoQuality
@@ -303,15 +304,11 @@ fun CameraScreen(
                         .clip(CircleShape)
                         .background(PixelColors.SurfaceContainerHigh)
                         .clickable {
-                            val intent = if (uiState.lastCapturedUri != null) {
-                                Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uiState.lastCapturedUri, "*/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                            } else {
-                                Intent(Intent.ACTION_VIEW).apply { type = "image/*" }
-                            }
-                            runCatching { context.startActivity(intent) }
+                            GalleryLauncher.openMedia(
+                                context = context,
+                                mediaUri = uiState.lastCapturedUri,
+                                tier = uiState.deviceProfile.tier
+                            )
                         }
                 ) {
                     Icon(

@@ -69,6 +69,7 @@ class LunaCameraEngine(
     private var imageReader: ImageReader? = null
     private var rawImageReader: ImageReader? = null
     private var isUsingRawNightSession: Boolean = false
+    private var forceJpegStillFallback: Boolean = false
     private var currentCharacteristics: CameraCharacteristics? = null
     private var currentCameraId: String = topology.mainBackCameraId
 
@@ -491,35 +492,69 @@ class LunaCameraEngine(
                 outputConfigs.add(OutputConfiguration(rReader.surface))
             }
 
-            val captureSize = chooseYuvStillCaptureSize(chars)
-            // v20.0 Direct Uncompressed Sensor/ISP YUV_420_888 Stream (zero ISP JPEG compression loss!)
-            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 6)
-            reader.setOnImageAvailableListener({ r ->
-                val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
-                val outOrient = computeOutputOrientationDegrees(chars)
-                val yuvFrame = YuvSensorConverter.extractFrame(image, outOrient)
-                image.close()
+            val reader = if (!forceJpegStillFallback) {
+                val captureSize = chooseYuvStillCaptureSize(chars)
+                // v23.0 Direct Uncompressed YUV_420_888 Stream (4-slot memory-safe buffer)
+                ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 4).apply {
+                    setOnImageAvailableListener({ r ->
+                        val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
+                        val outOrient = computeOutputOrientationDegrees(chars)
+                        val yuvFrame = YuvSensorConverter.extractFrame(image, outOrient)
+                        image.close()
 
-                var completedYuv: Pair<List<YuvSensorFrame>, Boolean>? = null
-                synchronized(burstLock) {
-                    if (isCollectingBurst) {
-                        yuvBurstFrames.add(yuvFrame)
-                        if (yuvBurstFrames.size >= expectedBurstCount) {
-                            completedYuv = yuvBurstFrames.toList() to burstHasUnderexposedFrame
-                            yuvBurstFrames.clear()
-                            isCollectingBurst = false
-                            burstHasUnderexposedFrame = false
+                        var completedYuv: Pair<List<YuvSensorFrame>, Boolean>? = null
+                        synchronized(burstLock) {
+                            if (isCollectingBurst) {
+                                yuvBurstFrames.add(yuvFrame)
+                                if (yuvBurstFrames.size >= expectedBurstCount) {
+                                    completedYuv = yuvBurstFrames.toList() to burstHasUnderexposedFrame
+                                    yuvBurstFrames.clear()
+                                    isCollectingBurst = false
+                                    burstHasUnderexposedFrame = false
+                                }
+                            } else {
+                                completedYuv = listOf(yuvFrame) to false
+                            }
                         }
-                    } else {
-                        completedYuv = listOf(yuvFrame) to false
-                    }
+                        completedYuv?.let { (frames, hasHighlightFrame) ->
+                            burstWatchdogRunnable?.let { handler.removeCallbacks(it) }
+                            burstWatchdogRunnable = null
+                            processAndSaveYuvBurst(frames, hasHighlightFrame)
+                        }
+                    }, handler)
                 }
-                completedYuv?.let { (frames, hasHighlightFrame) ->
-                    burstWatchdogRunnable?.let { handler.removeCallbacks(it) }
-                    burstWatchdogRunnable = null
-                    processAndSaveYuvBurst(frames, hasHighlightFrame)
+            } else {
+                val captureSize = chooseStillCaptureSize(chars)
+                ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 6).apply {
+                    setOnImageAvailableListener({ r ->
+                        val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
+                        val buf = image.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        image.close()
+
+                        var completedJpeg: Pair<List<ByteArray>, Boolean>? = null
+                        synchronized(burstLock) {
+                            if (isCollectingBurst) {
+                                burstFrames.add(bytes)
+                                if (burstFrames.size >= expectedBurstCount) {
+                                    completedJpeg = burstFrames.toList() to burstHasUnderexposedFrame
+                                    burstFrames.clear()
+                                    isCollectingBurst = false
+                                    burstHasUnderexposedFrame = false
+                                }
+                            } else {
+                                completedJpeg = listOf(bytes) to false
+                            }
+                        }
+                        completedJpeg?.let { (frames, hasHighlightFrame) ->
+                            burstWatchdogRunnable?.let { handler.removeCallbacks(it) }
+                            burstWatchdogRunnable = null
+                            processAndSaveCapturedBurst(frames, hasHighlightFrame)
+                        }
+                    }, handler)
                 }
-            }, handler)
+            }
             imageReader = reader
             outputConfigs.add(OutputConfiguration(reader.surface))
         }
@@ -536,9 +571,9 @@ class LunaCameraEngine(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (false && !forceStandardFallbackForMaxRes) {
-                        forceStandardFallbackForMaxRes = true
-                        onStatusMessage?.invoke("Đang dùng luồng độ phân giải gốc chuẩn của cảm biến...")
+                    if (!forceJpegStillFallback && currentMode != CaptureMode.VIDEO) {
+                        forceJpegStillFallback = true
+                        onStatusMessage?.invoke("Chuyển sang luồng JPEG chuẩn tương thích HAL...")
                         createCameraSession(camera, chars)
                     } else {
                         onStatusMessage?.invoke("Cấu hình phiên Camera2 thất bại")
@@ -1145,6 +1180,7 @@ class LunaCameraEngine(
                             // v16.0 Burst Watchdog: if HAL dropped a frame, flush collected frames after 650ms!
                             val watchdog = Runnable {
                                 var partialYuv: Pair<List<YuvSensorFrame>, Boolean>? = null
+                                var partialJpeg: Pair<List<ByteArray>, Boolean>? = null
                                 var partialRaw: List<RawBayerFrame>? = null
                                 synchronized(burstLock) {
                                     if (isCollectingBurst) {
@@ -1155,12 +1191,16 @@ class LunaCameraEngine(
                                         } else if (yuvBurstFrames.isNotEmpty()) {
                                             partialYuv = yuvBurstFrames.toList() to false
                                             yuvBurstFrames.clear()
+                                        } else if (burstFrames.isNotEmpty()) {
+                                            partialJpeg = burstFrames.toList() to false
+                                            burstFrames.clear()
                                         }
                                         burstHasUnderexposedFrame = false
                                     }
                                 }
                                 partialRaw?.let { processAndSaveRawNightBurst(it, chars) }
                                 partialYuv?.let { (f, h) -> processAndSaveYuvBurst(f, h) }
+                                partialJpeg?.let { (f, h) -> processAndSaveCapturedBurst(f, h) }
                             }
                             burstWatchdogRunnable?.let { handler.removeCallbacks(it) }
                             burstWatchdogRunnable = watchdog
@@ -1377,11 +1417,19 @@ class LunaCameraEngine(
                                 bitmap = finalBitmap,
                                 jpegQuality = 92,
                                 modeTag = mode.name,
-                                colorProfileTag = "${effectiveStyle.badge}$hdrSuffix • YUV"
+                                colorProfileTag = "${effectiveStyle.badge}$hdrSuffix • AI"
                             )
                         } finally {
                             finalBitmap.recycle()
                         }
+                    } else if (frames.isNotEmpty()) {
+                        // Guaranteed low-RAM NV21 fallback: never lose a photo on Pixel 7a or iQOO Z10x!
+                        MediaSaver.saveYuvFrameFallback(
+                            context = context,
+                            frame = frames.first(),
+                            modeTag = mode.name,
+                            colorProfileTag = "${effectiveStyle.badge}$hdrSuffix"
+                        )
                     } else null
                 }
 

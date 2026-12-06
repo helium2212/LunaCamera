@@ -13,6 +13,22 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
 
+    <queries>
+        <!-- Google Photos (default viewer for Google Pixel 7a) -->
+        <package android:name="com.google.android.apps.photos" />
+        <!-- vivo / iQOO OriginOS Album (default viewer for vivo iQOO Z10x 5G) -->
+        <package android:name="com.vivo.gallery" />
+        <package android:name="com.android.gallery3d" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="video/*" />
+        </intent>
+    </queries>
+
     <application
         android:name=".LunaCameraApp"
         android:allowBackup="true"
