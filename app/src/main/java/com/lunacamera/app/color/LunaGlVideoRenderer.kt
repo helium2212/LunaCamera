@@ -572,13 +572,19 @@ void main() {
 
     vec3 col = texture(sTexture, vTexCoord).rgb;
 
+    // FidelityFX-inspired Contrast Adaptive Sharpening (CAS) for razor-sharp, halo-free 4K/1080p video
     if (uSharpen > 0.01) {
         vec3 n = texture(sTexture, vTexCoord + vec2(0.0, uTexelSize.y)).rgb;
         vec3 s = texture(sTexture, vTexCoord - vec2(0.0, uTexelSize.y)).rgb;
         vec3 e = texture(sTexture, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb;
         vec3 w = texture(sTexture, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb;
-        vec3 blur = (n + s + e + w) * 0.25;
-        col = clamp(col + (col - blur) * uSharpen, 0.0, 1.0);
+
+        vec3 mn = min(col, min(min(n, s), min(e, w)));
+        vec3 mx = max(col, max(max(n, s), max(e, w)));
+        // Adaptive sharpening weight: boosts fine texture while suppressing ringing on high-contrast edges
+        vec3 amp = clamp(min(mn, 1.0 - mx) / (mx + vec3(1e-4)), 0.0, 1.0);
+        vec3 weight = sqrt(amp) * (-0.125 - 0.16 * clamp(uSharpen, 0.0, 1.0));
+        col = clamp((col + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);
     }
 
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));

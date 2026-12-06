@@ -101,7 +101,7 @@ object ColorScienceProfiles {
                 saturation = 1.12f,
                 shadowLift = deviceShadowLift,
                 highlightRollOff = 0.24f,
-                sharpenAmount = 0.24f
+                sharpenAmount = 0.58f
             )
             VideoColorStyle.INSTA360_LUNA_LEICA_NATURAL -> ShaderColorParams(
                 modeId = 1,
@@ -111,7 +111,7 @@ object ColorScienceProfiles {
                 saturation = 1.03f,
                 shadowLift = deviceShadowLift * 0.9f,
                 highlightRollOff = 0.22f,
-                sharpenAmount = 0.18f
+                sharpenAmount = 0.45f
             )
             VideoColorStyle.INSTA360_LUNA_LEICA_CHROME -> ShaderColorParams(
                 modeId = 4,
@@ -121,7 +121,7 @@ object ColorScienceProfiles {
                 saturation = 0.93f,
                 shadowLift = deviceShadowLift * 0.65f,
                 highlightRollOff = 0.28f,
-                sharpenAmount = 0.20f
+                sharpenAmount = 0.50f
             )
             VideoColorStyle.INSTA360_LUNA_PUREVIDEO -> ShaderColorParams(
                 modeId = 2,
@@ -131,7 +131,7 @@ object ColorScienceProfiles {
                 saturation = 1.12f,
                 shadowLift = (deviceShadowLift + 0.15f).coerceAtMost(0.38f),
                 highlightRollOff = 0.30f,
-                sharpenAmount = 0.18f
+                sharpenAmount = 0.45f
             )
             VideoColorStyle.INSTA360_LUNA_ILOG -> ShaderColorParams(
                 modeId = 3,

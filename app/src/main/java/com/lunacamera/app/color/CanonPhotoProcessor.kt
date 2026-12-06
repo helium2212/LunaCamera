@@ -1070,10 +1070,19 @@ object CanonPhotoProcessor {
                                 (((pd ushr 16) and 0xFF) * 77 + ((pd ushr 8) and 0xFF) * 150 + (pd and 0xFF) * 29)
                             ) ushr 10
 
+                            val lL = (((pl ushr 16) and 0xFF) * 77 + ((pl ushr 8) and 0xFF) * 150 + (pl and 0xFF) * 29) ushr 8
+                            val lR = (((pr ushr 16) and 0xFF) * 77 + ((pr ushr 8) and 0xFF) * 150 + (pr and 0xFF) * 29) ushr 8
+                            val lU = (((pu ushr 16) and 0xFF) * 77 + ((pu ushr 8) and 0xFF) * 150 + (pu and 0xFF) * 29) ushr 8
+                            val lD = (((pd ushr 16) and 0xFF) * 77 + ((pd ushr 8) and 0xFF) * 150 + (pd and 0xFF) * 29) ushr 8
+                            val minL = min(cLuma255, min(min(lL, lR), min(lU, lD)))
+                            val maxL = max(cLuma255, max(max(lL, lR), max(lU, lD)))
                             val detail = cLuma255 - avgLuma
                             val absDetail = abs(detail)
-                            if (absDetail in sharpenNoiseGate..72) {
-                                val delta = (detail * sharpenAmount).toInt().coerceIn(-26, 26)
+                            if (absDetail in sharpenNoiseGate..76) {
+                                // Contrast-Adaptive attenuation: prevents ringing/halos on harsh high-contrast edges
+                                val headroom = min(minL, 255 - maxL).toFloat() / (maxL.toFloat() + 8f)
+                                val casScale = sqrt(headroom.coerceIn(0.15f, 1.0f))
+                                val delta = (detail * sharpenAmount * (0.75f + 0.55f * casScale)).toInt().coerceIn(-28, 28)
                                 r = (r + delta).coerceIn(0, 255)
                                 g = (g + delta).coerceIn(0, 255)
                                 b = (b + delta).coerceIn(0, 255)

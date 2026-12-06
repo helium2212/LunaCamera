@@ -252,7 +252,7 @@ class LunaCameraEngine(
                         }
                     }
                     tapAfResetRunnable = resetTask
-                    handler.postDelayed(resetTask, 750L)
+                    handler.postDelayed(resetTask, if (currentMode == CaptureMode.VIDEO) 450L else 750L)
                 }
             }
         }
@@ -537,7 +537,7 @@ class LunaCameraEngine(
         if (tonemapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
         }
-        if (isStillCapture) {
+        if (isStillCapture || currentMode == CaptureMode.VIDEO) {
             val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
             if (hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
@@ -555,8 +555,26 @@ class LunaCameraEngine(
             }
         }
 
-        // Fast preview edge/NR vs high-quality still capture (keeps preview 60fps silky smooth!)
-        if (!isStillCapture && (profile.originOsEdgeModeWorkaround || currentMode == CaptureMode.VIDEO)) {
+        // Engage dedicated Video ISP (fast Video PDAF, 3DNR, fast AWB) & 50Hz/60Hz Anti-Banding
+        if (!isStillCapture) {
+            builder.set(
+                CaptureRequest.CONTROL_CAPTURE_INTENT,
+                if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
+                else CameraMetadata.CONTROL_CAPTURE_INTENT_PREVIEW
+            )
+        }
+        val antibandingModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        if (antibandingModes.contains(CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)) {
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        }
+
+        // High-Quality Edge/NR for crisp video & photos (only fall back to FAST on OriginOS 5 at 60fps to prevent frame drops)
+        val useFastFor60FpsOriginOs = !isStillCapture &&
+            profile.originOsEdgeModeWorkaround &&
+            currentMode == CaptureMode.VIDEO &&
+            currentVideoQuality.fps >= 60
+
+        if (useFastFor60FpsOriginOs) {
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
         } else {
@@ -1016,6 +1034,19 @@ class LunaCameraEngine(
                     if (useHevc) MediaRecorder.VideoEncoder.HEVC
                     else MediaRecorder.VideoEncoder.H264
                 )
+                runCatching {
+                    if (useHevc) {
+                        setVideoEncodingProfileLevel(
+                            android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain,
+                            android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                        )
+                    } else {
+                        setVideoEncodingProfileLevel(
+                            android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+                            android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                        )
+                    }
+                }
                 setVideoSize(quality.width, quality.height)
                 setOrientationHint(orientationHint)
                 setVideoFrameRate(if (isTimeShift) 30 else quality.fps)
@@ -1103,7 +1134,14 @@ class LunaCameraEngine(
         if (currentMode == CaptureMode.VIDEO) {
             val targetW = currentVideoQuality.width
             val targetH = currentVideoQuality.height
-            return sizes.firstOrNull { it.width == targetW && it.height == targetH }
+            val exact = sizes.firstOrNull { it.width == targetW && it.height == targetH }
+            if (exact != null) return exact
+            // Prefer largest 16:9 stream <= targetW so we maximize real sensor detail without upscaling small preview buffers
+            val sixteenNine = sizes.filter {
+                abs((it.width.toFloat() / it.height.toFloat()) - (16f / 9f)) < 0.06f &&
+                    it.width <= targetW
+            }
+            return sixteenNine.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: sizes.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) }
                 ?: Size(1920, 1080)
         }
