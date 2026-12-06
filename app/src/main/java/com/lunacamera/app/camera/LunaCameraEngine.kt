@@ -31,6 +31,7 @@ import com.lunacamera.app.color.PhotoColorStyle
 import com.lunacamera.app.hardware.CameraDeviceResolver
 import com.lunacamera.app.hardware.DeviceProfile
 import com.lunacamera.app.hardware.ResolvedCameraTopology
+import com.lunacamera.app.hardware.SensorTuningProfile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -266,19 +267,27 @@ class LunaCameraEngine(
         WhiteBalanceOption.TUNGSTEN -> -0.065f
     }
 
+    private fun activeSensorTuning(): SensorTuningProfile {
+        val isUw = (!isFrontCamera && (currentMode == CaptureMode.ULTRAWIDE || currentZoomRatio < 0.85f))
+        return SensorTuningProfile.resolve(profile, isFrontCamera, isUw)
+    }
+
     private fun updateShaderForCurrentMode() {
+        val sensorTune = activeSensorTuning()
         val wbOffset = wbShaderWarmthOffset(currentManual.whiteBalance)
         val hdrActive = currentManual.hdrMode != HdrMode.OFF
         val shaderParams = if (currentMode == CaptureMode.VIDEO) {
             ColorScienceProfiles.forVideo(
                 style = currentSettings.videoColorStyle,
-                deviceShadowLift = profile.lunaUltraShadowLift,
+                deviceShadowLift = sensorTune.videoShadowLift,
                 manualWbWarmthOffset = wbOffset,
                 hdrActive = hdrActive,
                 stageModeActive = (currentVideoSubMode == LunaVideoSubMode.STAGE),
                 pureVideoModeActive = (currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO),
                 cinemaScope235 = (currentSettings.videoAspectRatio == VideoAspectRatio.CINEMA_235),
-                shadowSliderOffset = currentManual.shadowSliderBias * 0.45f
+                shadowSliderOffset = currentManual.shadowSliderBias * 0.45f,
+                sensorCasScale = sensorTune.videoCasScale,
+                sensorHighlightRollBoost = sensorTune.videoHighlightRollBoost
             )
         } else {
             val effectiveStyle = if (currentMode == CaptureMode.PORTRAIT) {
@@ -288,7 +297,7 @@ class LunaCameraEngine(
             }
             ColorScienceProfiles.forPhotoPreview(
                 style = effectiveStyle,
-                deviceWarmthBias = profile.canonWarmthBias,
+                deviceWarmthBias = sensorTune.canonWarmthBias,
                 manualWbWarmthOffset = wbOffset,
                 hdrActive = hdrActive,
                 shadowSliderOffset = currentManual.shadowSliderBias * 0.45f
@@ -799,7 +808,7 @@ class LunaCameraEngine(
             if (burstCount > 1) {
                 val requests = if (usePixelHighlightBracket) {
                     val evStep = topology.evStep.coerceAtLeast(0.1f)
-                    val dropSteps = (1.5f / evStep).toInt().coerceAtLeast(3)
+                    val dropSteps = (activeSensorTuning().hdrUnderExposureEv / evStep).toInt().coerceAtLeast(3)
                     val underEv = (currentManual.evCompensationSteps - dropSteps)
                         .coerceIn(topology.evRange.lower, topology.evRange.upper)
                     val darkBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -863,6 +872,7 @@ class LunaCameraEngine(
         val aperture = currentBokehAperture
         val wbOffset = wbShaderWarmthOffset(currentManual.whiteBalance)
         val hdrMode = currentManual.hdrMode
+        val sensorTune = activeSensorTuning()
 
         processingScope.launch {
             try {
@@ -883,13 +893,18 @@ class LunaCameraEngine(
                     frames = frames,
                     options = CanonPhotoProcessor.ProcessOptions(
                         style = effectiveStyle,
-                        deviceWarmthBias = profile.canonWarmthBias,
+                        deviceWarmthBias = sensorTune.canonWarmthBias,
                         manualWbWarmthOffset = wbOffset,
                         capturedIso = currentManual.isoValue ?: lastSensorIso,
                         enableSmartHdr = hdrMode != HdrMode.OFF,
                         hdrStrength = hdrStrength,
                         shadowSliderBias = currentManual.shadowSliderBias,
                         hasUnderexposedHighlightFrame = hasHighlightFrame,
+                        sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
+                        sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
+                        sensorSharpenScale = sensorTune.photoSharpenScale,
+                        sensorClarityScale = sensorTune.clarityScale,
+                        sensorDehazeScale = sensorTune.dehazeScale,
                         targetStandard12Mp = (mode == CaptureMode.PHOTO_12MP && !front),
                         preserveUncroppedMaxRes = (mode == CaptureMode.FULL_RES_UNCROPPED),
                         applyPortraitEnhancement = (mode == CaptureMode.PORTRAIT),

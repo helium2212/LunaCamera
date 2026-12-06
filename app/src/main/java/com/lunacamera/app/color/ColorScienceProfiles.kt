@@ -84,7 +84,9 @@ object ColorScienceProfiles {
         stageModeActive: Boolean = false,
         pureVideoModeActive: Boolean = false,
         cinemaScope235: Boolean = false,
-        shadowSliderOffset: Float = 0f
+        shadowSliderOffset: Float = 0f,
+        sensorCasScale: Float = 1.0f,
+        sensorHighlightRollBoost: Float = 0.0f
     ): ShaderColorParams {
         val effectiveStyle = if (pureVideoModeActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) {
             VideoColorStyle.INSTA360_LUNA_PUREVIDEO
@@ -153,7 +155,8 @@ object ColorScienceProfiles {
         return base.copy(
             warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f),
             shadowLift = (base.shadowLift + hdrShadowBoost + shadowSliderOffset).coerceIn(-0.15f, 0.48f),
-            highlightRollOff = (base.highlightRollOff + hdrHighlightBoost + stageHighlightBoost).coerceAtMost(0.55f),
+            highlightRollOff = (base.highlightRollOff + hdrHighlightBoost + stageHighlightBoost + sensorHighlightRollBoost).coerceAtMost(0.60f),
+            sharpenAmount = (base.sharpenAmount * sensorCasScale).coerceIn(0.05f, 0.85f),
             cinemaScope235 = cinemaScope235
         )
     }

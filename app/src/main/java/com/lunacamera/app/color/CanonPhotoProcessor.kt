@@ -52,8 +52,13 @@ object CanonPhotoProcessor {
         val capturedIso: Int = 200,
         val enableSmartHdr: Boolean = true,
         val hdrStrength: Float = 0.60f,
-        val shadowSliderBias: Float = 0.0f, // Pixel Live Shadows slider (-0.5 .. +0.5)
-        val hasUnderexposedHighlightFrame: Boolean = false, // Last frame in burst is -1.5 EV Pixel HDR+ highlight frame
+        val shadowSliderBias: Float = 0.0f,
+        val hasUnderexposedHighlightFrame: Boolean = false,
+        val sensorLumaDenoiseScale: Float = 1.0f,
+        val sensorChromaDenoiseScale: Float = 1.0f,
+        val sensorSharpenScale: Float = 1.0f,
+        val sensorClarityScale: Float = 1.0f,
+        val sensorDehazeScale: Float = 1.0f,
         val targetStandard12Mp: Boolean,
         val preserveUncroppedMaxRes: Boolean,
         val applyPortraitEnhancement: Boolean,
@@ -143,10 +148,19 @@ object CanonPhotoProcessor {
 
         // Stage 2: ISO- & Shadow-Adaptive Bilateral Luminance + Chroma Denoising
         if (!options.preserveUncroppedMaxRes) {
-            applyAdaptiveLumaChromaDenoiseParallel(bitmap, options.capturedIso)
+            applyAdaptiveLumaChromaDenoiseParallel(
+                bitmap = bitmap,
+                capturedIso = options.capturedIso,
+                lumaScale = options.sensorLumaDenoiseScale,
+                chromaScale = options.sensorChromaDenoiseScale
+            )
         } else {
-            // Lighter chroma-only pass on full-res uncropped frames to stay super fast
-            applyAdaptiveLumaChromaDenoiseParallel(bitmap, (options.capturedIso * 0.55f).toInt())
+            applyAdaptiveLumaChromaDenoiseParallel(
+                bitmap = bitmap,
+                capturedIso = (options.capturedIso * 0.55f).toInt(),
+                lumaScale = options.sensorLumaDenoiseScale * 0.85f,
+                chromaScale = options.sensorChromaDenoiseScale
+            )
         }
 
         // Stage 3: Native Skia Canon EOS Color Calibration Matrix + Saturation
@@ -168,6 +182,9 @@ object CanonPhotoProcessor {
             enableSmartHdr = options.enableSmartHdr,
             hdrStrength = options.hdrStrength,
             shadowSliderBias = options.shadowSliderBias,
+            sensorSharpenScale = options.sensorSharpenScale,
+            sensorClarityScale = options.sensorClarityScale,
+            sensorDehazeScale = options.sensorDehazeScale,
             isMaxRes = options.preserveUncroppedMaxRes
         )
 
@@ -608,7 +625,9 @@ object CanonPhotoProcessor {
      */
     private suspend fun applyAdaptiveLumaChromaDenoiseParallel(
         bitmap: Bitmap,
-        capturedIso: Int
+        capturedIso: Int,
+        lumaScale: Float = 1.0f,
+        chromaScale: Float = 1.0f
     ) = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
@@ -616,13 +635,14 @@ object CanonPhotoProcessor {
         val rowsPerBand = (h + cores - 1) / cores
 
         // Adaptive bilateral range threshold scaled by real camera ISO
-        val baseLumaSigma = when {
+        val rawLumaSigma = when {
             capturedIso <= 120 -> 9f
             capturedIso <= 320 -> 14f
             capturedIso <= 800 -> 20f
             else -> 27f
         }
-        val chromaSigma = (baseLumaSigma * 1.9f).coerceIn(20f, 46f)
+        val baseLumaSigma = (rawLumaSigma * lumaScale).coerceIn(6f, 38f)
+        val chromaSigma = (baseLumaSigma * 1.85f * (chromaScale / lumaScale.coerceAtLeast(0.5f))).coerceIn(18f, 56f)
 
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
@@ -893,6 +913,9 @@ object CanonPhotoProcessor {
         enableSmartHdr: Boolean,
         hdrStrength: Float,
         shadowSliderBias: Float,
+        sensorSharpenScale: Float,
+        sensorClarityScale: Float,
+        sensorDehazeScale: Float,
         isMaxRes: Boolean
     ) = coroutineScope {
         val w = bitmap.width
@@ -934,7 +957,7 @@ object CanonPhotoProcessor {
             }
         }
 
-        val dehazeBlack = (blackFloor * 0.72f) / 255f
+        val dehazeBlack = (blackFloor * 0.72f * sensorDehazeScale).coerceAtMost(42f) / 255f
         val dehazeWhite = (255f - (255 - whiteCeil) * 0.45f) / 255f
         val dehazeSpan = (dehazeWhite - dehazeBlack).coerceAtLeast(0.76f)
 
@@ -987,14 +1010,15 @@ object CanonPhotoProcessor {
         val shadowGain = ((if (enableSmartHdr) 0.22f * hdrStrength else 0f) + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.52f)
         val highlightCompress = if (enableSmartHdr) 0.30f * hdrStrength else 0f
         // Midtone optical clarity punch (makes photos look crisp & glass-clear)
-        val clarityAmount = if (portraitBoost) 0.14f else 0.22f
+        val clarityAmount = ((if (portraitBoost) 0.14f else 0.22f) * sensorClarityScale).coerceIn(0.08f, 0.30f)
         // Post-denoise edge sharpening scaled gracefully with ISO
-        val sharpenAmount = when {
+        val baseSharpen = when {
             portraitBoost -> 0.30f
             isMaxRes -> 0.38f
             capturedIso > 800 -> 0.36f
             else -> 0.54f
         }
+        val sharpenAmount = (baseSharpen * sensorSharpenScale).coerceIn(0.18f, 0.72f)
         val sharpenNoiseGate = if (capturedIso > 600) 9 else 5
 
         val jobs = (0 until cores).map { band ->
