@@ -15,6 +15,8 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
+import android.os.PowerManager
 import android.media.ImageReader
 import android.media.MediaRecorder
 import android.net.Uri
@@ -38,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import kotlin.math.abs
 
@@ -50,6 +53,7 @@ class LunaCameraEngine(
 
     private val glRenderer = LunaGlVideoRenderer()
     private val gyroStabilizer = GyroStabilizer(context)
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var cameraThread: HandlerThread? = null
@@ -95,6 +99,10 @@ class LunaCameraEngine(
     private var lastAfState: Int = CameraMetadata.CONTROL_AF_STATE_INACTIVE
     @Volatile
     private var lastSensorIso: Int = 200
+    @Volatile
+    private var lastSensorExposureNs: Long = 16_666_666L
+    private var lastThermalCheckMs: Long = 0L
+    private var thermalGuardNotified: Boolean = false
     private var pendingAfCaptureRunnable: Runnable? = null
     private var tapAfResetRunnable: Runnable? = null
 
@@ -192,17 +200,20 @@ class LunaCameraEngine(
     }
 
     private fun updateSoftwareEisState() {
-        val wantSoftwareEis = currentSettings.enableStabilization &&
+        val isNonOisHardware = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
+        val wantVideoEis = currentSettings.enableStabilization &&
             currentMode == CaptureMode.VIDEO &&
             !isFrontCamera &&
-            (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
-        if (wantSoftwareEis) {
+            isNonOisHardware
+        // TDD Section 4.2: keep Gyroscope active in still photo mode on non-OIS iQOO Z10x for 1/20s Gyro Shutter Lock!
+        val wantGyroSensor = wantVideoEis || (isNonOisHardware && !isFrontCamera)
+
+        if (wantGyroSensor) {
             if (!gyroStabilizer.isEnabled) gyroStabilizer.start()
-            glRenderer.setSoftwareEis(true, gyroStabilizer)
         } else {
             if (gyroStabilizer.isEnabled) gyroStabilizer.stop()
-            glRenderer.setSoftwareEis(false, null)
         }
+        glRenderer.setSoftwareEis(wantVideoEis, if (wantVideoEis) gyroStabilizer else null)
     }
 
     fun updateBokehAperture(aperture: Float) {
@@ -490,6 +501,22 @@ class LunaCameraEngine(
             result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)?.let {
                 if (it > 0) lastSensorIso = it
             }
+            result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.let {
+                if (it > 0L) lastSensorExposureNs = it
+            }
+            // TDD Section 5: Pixel 7a 4K@60fps Thermal Guard (checked every 3 seconds)
+            if (isRecordingInternal && currentVideoQuality == VideoQuality.UHD_4K_60) {
+                val now = System.currentTimeMillis()
+                if (now - lastThermalCheckMs > 3000L) {
+                    lastThermalCheckMs = now
+                    val severe = powerManager.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+                    glRenderer.setThermalGuardActive(severe)
+                    if (severe && !thermalGuardNotified) {
+                        thermalGuardNotified = true
+                        onStatusMessage?.invoke("Thermal Guard: Đã giảm tải GPU để giữ 4K60 ổn định")
+                    }
+                }
+            }
         }
     }
 
@@ -558,8 +585,15 @@ class LunaCameraEngine(
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         }
 
+        val isVideoLogMode = (currentMode == CaptureMode.VIDEO &&
+            currentSettings.videoColorStyle == com.lunacamera.app.color.VideoColorStyle.INSTA360_LUNA_ILOG)
         val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
-        if (tonemapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
+        if (isVideoLogMode && tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
+            // TDD Section 8.2: Flat linear tonemap curve for I-Log / Log-M
+            val linear = floatArrayOf(0.0f, 0.0f, 1.0f, 1.0f)
+            builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+            builder.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(linear, linear, linear))
+        } else if (tonemapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
         }
         if (isStillCapture || currentMode == CaptureMode.VIDEO) {
@@ -599,7 +633,11 @@ class LunaCameraEngine(
             currentMode == CaptureMode.VIDEO &&
             currentVideoQuality.fps >= 60
 
-        if (useFastFor60FpsOriginOs) {
+        if (isVideoLogMode) {
+            // TDD Section 8.2: Disable ISP sharpening in I-Log / Log-M mode
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+        } else if (useFastFor60FpsOriginOs) {
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
         } else {
@@ -816,7 +854,24 @@ class LunaCameraEngine(
                 set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
             }
             applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
-            if (burstCount > 1 && !isManualExp) {
+            // TDD Section 4.2: iQOO Z10x Anti-Blur Gyro Shutter Lock (cap exposure at 1/20s = 50ms when hand shakes)
+            val isNonOisDevice = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
+            val needsGyroShutterCap = isNonOisDevice &&
+                !isFrontCamera &&
+                !isManualExp &&
+                gyroStabilizer.isEnabled &&
+                gyroStabilizer.shakeMagnitudeRadPerSec > 0.16f &&
+                lastSensorExposureNs > 50_000_000L
+
+            if (needsGyroShutterCap) {
+                val capNs = 50_000_000L.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
+                val boostRatio = (lastSensorExposureNs.toFloat() / capNs.toFloat()).coerceIn(1.0f, 3.0f)
+                val boostedIso = (lastSensorIso * boostRatio).toInt()
+                    .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
+                captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, capNs)
+                captureBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, boostedIso)
+            } else if (burstCount > 1 && !isManualExp) {
                 captureBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
                 captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
             }
@@ -936,12 +991,14 @@ class LunaCameraEngine(
                 )
 
                 val hdrSuffix = if (hdrMode != HdrMode.OFF) " • HDR" else ""
-                val savedUri = MediaSaver.savePhotoJpeg(
-                    context = context,
-                    jpegBytes = processed,
-                    modeTag = mode.name,
-                    colorProfileTag = "${effectiveStyle.badge}$hdrSuffix"
-                )
+                val savedUri = withContext(Dispatchers.IO) {
+                    MediaSaver.savePhotoJpeg(
+                        context = context,
+                        jpegBytes = processed,
+                        modeTag = mode.name,
+                        colorProfileTag = "${effectiveStyle.badge}$hdrSuffix"
+                    )
+                }
 
                 if (savedUri != null) {
                     onMediaSaved?.invoke(savedUri)
@@ -1112,6 +1169,8 @@ class LunaCameraEngine(
     fun stopVideoRecording() {
         if (!isRecordingInternal) return
         isRecordingInternal = false
+        thermalGuardNotified = false
+        glRenderer.setThermalGuardActive(false)
         glRenderer.stopRecording()
 
         val recorder = mediaRecorder

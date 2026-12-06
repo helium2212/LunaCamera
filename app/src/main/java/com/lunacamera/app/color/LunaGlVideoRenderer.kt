@@ -63,6 +63,9 @@ class LunaGlVideoRenderer {
     private var uSharpenLoc: Int = -1
     private var uTexelSizeLoc: Int = -1
     private var uCinemaBarsLoc: Int = -1
+    private var uRollingSkewLoc: Int = -1
+    private var uLutTexLoc: Int = -1
+    private val lutTextureIds = IntArray(5)
 
     private val texMatrix = FloatArray(16)
     private val previewMvp = FloatArray(16)
@@ -84,6 +87,8 @@ class LunaGlVideoRenderer {
     @Volatile
     private var softwareEisEnabled: Boolean = false
     private var gyroStabilizer: GyroStabilizer? = null
+    @Volatile
+    private var thermalGuardActive: Boolean = false
 
     // Monotonic presentation timestamp tracking for rock-solid MP4 muxing & TimeShift
     private var recordingStartPtsNs: Long = 0L
@@ -99,13 +104,32 @@ class LunaGlVideoRenderer {
         ColorScienceProfiles.forPhotoPreview(PhotoColorStyle.CANON_STANDARD, 1.03f)
     )
 
-    private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(QUAD_COORDS.size * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(QUAD_COORDS)
-            position(0)
+    private val meshVertexCount: Int = (MESH_STRIPS + 1) * 2
+    private val vertexBuffer: FloatBuffer = buildRollingShutterMeshBuffer()
+
+    private fun buildRollingShutterMeshBuffer(): FloatBuffer {
+        val floats = FloatArray(meshVertexCount * 4)
+        var idx = 0
+        for (i in 0..MESH_STRIPS) {
+            val v = i.toFloat() / MESH_STRIPS.toFloat()
+            val y = -1.0f + 2.0f * v
+            // Left vertex (x=-1, y, u=0, v)
+            floats[idx++] = -1.0f; floats[idx++] = y; floats[idx++] = 0.0f; floats[idx++] = v
+            // Right vertex (x=+1, y, u=1, v)
+            floats[idx++] = 1.0f; floats[idx++] = y; floats[idx++] = 1.0f; floats[idx++] = v
         }
+        return ByteBuffer.allocateDirect(floats.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(floats)
+                position(0)
+            }
+    }
+
+    fun setThermalGuardActive(active: Boolean) {
+        thermalGuardActive = active
+    }
 
     fun setSoftwareEis(enabled: Boolean, stabilizer: GyroStabilizer?) {
         softwareEisEnabled = enabled
@@ -247,6 +271,8 @@ class LunaGlVideoRenderer {
                     GLES30.glDeleteTextures(1, intArrayOf(oesTextureId), 0)
                     oesTextureId = 0
                 }
+                GLES30.glDeleteTextures(lutTextureIds.size, lutTextureIds, 0)
+                for (m in lutTextureIds.indices) lutTextureIds[m] = 0
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                     EGL14.eglMakeCurrent(
                         eglDisplay,
@@ -363,6 +389,11 @@ class LunaGlVideoRenderer {
         uSharpenLoc = GLES30.glGetUniformLocation(programId, "uSharpen")
         uTexelSizeLoc = GLES30.glGetUniformLocation(programId, "uTexelSize")
         uCinemaBarsLoc = GLES30.glGetUniformLocation(programId, "uCinemaBars")
+        uRollingSkewLoc = GLES30.glGetUniformLocation(programId, "uRollingSkew")
+        uLutTexLoc = GLES30.glGetUniformLocation(programId, "sLut3D")
+        for (m in 0 until lutTextureIds.size) {
+            lutTextureIds[m] = Lut3DGenerator.create3DLutTexture(m)
+        }
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -511,10 +542,27 @@ class LunaGlVideoRenderer {
         GLES30.glUniform1f(uSatLoc, params.saturation)
         GLES30.glUniform1f(uShadowLiftLoc, params.shadowLift)
         GLES30.glUniform1f(uHighlightRollLoc, params.highlightRollOff)
-        GLES30.glUniform1f(uSharpenLoc, params.sharpenAmount)
+        // Thermal Guard (TDD Section 5): automatically disable GPU CAS sharpening under SEVERE thermal state
+        GLES30.glUniform1f(uSharpenLoc, if (thermalGuardActive) 0.0f else params.sharpenAmount)
         GLES30.glUniform2f(uTexelSizeLoc, 1f / viewportW.toFloat(), 1f / viewportH.toFloat())
-        // Apply 2.35:1 CinemaScope letterbox bars in encoder landscape space (top/bottom 12.2%)
         GLES30.glUniform1f(uCinemaBarsLoc, if (params.cinemaScope235 && isRecorderTarget) 0.122f else 0.0f)
+
+        // 12-strip Rolling Shutter Compensation (TDD Section 5): shear strips opposite to gyro angular velocity
+        val eis = gyroStabilizer
+        if (softwareEisEnabled && eis != null && eis.isEnabled) {
+            // Typical mobile rolling shutter readout skew ~18ms
+            val skewX = (-eis.velYawRadPerSec * 0.018f * 1.2f).coerceIn(-0.045f, 0.045f)
+            val skewY = (eis.velPitchRadPerSec * 0.018f * 1.2f).coerceIn(-0.045f, 0.045f)
+            GLES30.glUniform2f(uRollingSkewLoc, skewX, skewY)
+        } else {
+            GLES30.glUniform2f(uRollingSkewLoc, 0.0f, 0.0f)
+        }
+
+        // Bind hardware-interpolated 17x17x17 3D LUT on GL_TEXTURE1 (TDD Section 8.2)
+        val lutIdx = params.modeId.coerceIn(0, lutTextureIds.lastIndex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureIds[lutIdx])
+        GLES30.glUniform1i(uLutTexLoc, 1)
 
         vertexBuffer.position(0)
         GLES30.glEnableVertexAttribArray(0)
@@ -524,7 +572,7 @@ class LunaGlVideoRenderer {
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, vertexBuffer)
 
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, meshVertexCount)
 
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
@@ -532,6 +580,7 @@ class LunaGlVideoRenderer {
 
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        private const val MESH_STRIPS = 12
 
         private val QUAD_COORDS = floatArrayOf(
             -1.0f, -1.0f, 0.0f, 0.0f,
@@ -545,10 +594,13 @@ layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aTexCoord;
 uniform mat4 uMvpMatrix;
 uniform mat4 uTexMatrix;
+uniform vec2 uRollingSkew;
 out vec2 vTexCoord;
 out vec2 vRawUv;
 void main() {
-    gl_Position = uMvpMatrix * vec4(aPos, 0.0, 1.0);
+    // Per-strip Rolling Shutter Compensation (jello-effect mesh warp)
+    vec2 warpedPos = aPos + uRollingSkew * (aTexCoord.y - 0.5);
+    gl_Position = uMvpMatrix * vec4(warpedPos, 0.0, 1.0);
     vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
     vRawUv = aTexCoord;
 }
@@ -573,6 +625,7 @@ uniform float uHighlightRoll;
 uniform float uSharpen;
 uniform vec2 uTexelSize;
 uniform float uCinemaBars;
+uniform sampler3D sLut3D;
 
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -690,6 +743,10 @@ void main() {
     float finalLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
     col = clamp(mix(vec3(finalLuma), col, uSaturation), 0.0, 1.0);
 
+    // Hardware trilinear 17x17x17 3D LUT polish (TDD Section 8.2)
+    vec3 lutCoord = (col * 16.0 + 0.5) / 17.0;
+    vec3 lutCol = texture(sLut3D, lutCoord).rgb;
+    col = mix(col, lutCol, 0.55);
     fragColor = vec4(col, 1.0);
 }
 """
