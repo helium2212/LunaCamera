@@ -214,7 +214,7 @@ object CanonPhotoProcessor {
                 highlightKnee = options.sensorHighlightKnee,
                 shadowChromaThreshold = options.sensorShadowChromaThreshold,
                 sharpenGateOffset = options.sensorSharpenGateOffset,
-                suppressIndoorShadowChroma = options.isIqooMediaTek && options.capturedIso >= 350,
+                suppressIndoorShadowChroma = options.capturedIso >= 250 || options.isNightSight,
                 isNightMode = isLowLight
             )
 
@@ -361,7 +361,7 @@ object CanonPhotoProcessor {
                 highlightKnee = options.sensorHighlightKnee,
                 shadowChromaThreshold = options.sensorShadowChromaThreshold,
                 sharpenGateOffset = options.sensorSharpenGateOffset,
-                suppressIndoorShadowChroma = options.isIqooMediaTek && options.capturedIso >= 350,
+                suppressIndoorShadowChroma = options.capturedIso >= 250 || options.isNightSight,
                 isNightMode = true
             )
 
@@ -487,7 +487,7 @@ object CanonPhotoProcessor {
             highlightKnee = options.sensorHighlightKnee,
             shadowChromaThreshold = options.sensorShadowChromaThreshold,
             sharpenGateOffset = options.sensorSharpenGateOffset,
-            suppressIndoorShadowChroma = options.isIqooMediaTek && options.capturedIso >= 350,
+            suppressIndoorShadowChroma = options.capturedIso >= 250 || options.isNightSight,
             isNightMode = isLowLight
         )
 

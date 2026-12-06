@@ -220,15 +220,27 @@ object MultiScaleGuidedDenoiser {
                         val a = localVar / (localVar + adaptiveEps)
                         val cleanY = a * cy + (1f - a) * meanY
 
-                        // 2. Full-Res Edge-Preserving Chroma Filter + Guided Coarse Blotch Fusion
-                        var cbSum = cbPlane[idx] * 2.0f
-                        var crSum = crPlane[idx] * 2.0f
+                        // 2. Full-Res Impulse-Guarded Edge-Preserving Chroma Filter + Guided Coarse Blotch Fusion
+                        val cbC = cbPlane[idx]; val crC = crPlane[idx]
+                        val cbL = cbPlane[rowC + x - 1]; val crL = crPlane[rowC + x - 1]
+                        val cbR = cbPlane[rowC + x + 1]; val crR = crPlane[rowC + x + 1]
+                        val cbU = cbPlane[rowU + x]; val crU = crPlane[rowU + x]
+                        val cbD = cbPlane[rowD + x]; val crD = crPlane[rowD + x]
+
+                        // Impulse despike: if center chroma deviates sharply from its 4 neighbors (red/green dot), clamp to neighbor avg!
+                        val nbCb = (cbL + cbR + cbU + cbD) * 0.25f
+                        val nbCr = (crL + crR + crU + crD) * 0.25f
+                        val safeCbC = if (abs(cbC - nbCb) > 10f) nbCb else cbC
+                        val safeCrC = if (abs(crC - nbCr) > 10f) nbCr else crC
+
+                        var cbSum = safeCbC * 2.0f
+                        var crSum = safeCrC * 2.0f
                         var cW = 2.0f
 
-                        if (abs(y3 - cy) < chromaEdgeThresh) { cbSum += cbPlane[rowC + x - 1]; crSum += crPlane[rowC + x - 1]; cW += 1f }
-                        if (abs(y5 - cy) < chromaEdgeThresh) { cbSum += cbPlane[rowC + x + 1]; crSum += crPlane[rowC + x + 1]; cW += 1f }
-                        if (abs(y1 - cy) < chromaEdgeThresh) { cbSum += cbPlane[rowU + x]; crSum += crPlane[rowU + x]; cW += 1f }
-                        if (abs(y7 - cy) < chromaEdgeThresh) { cbSum += cbPlane[rowD + x]; crSum += crPlane[rowD + x]; cW += 1f }
+                        if (abs(y3 - cy) < chromaEdgeThresh) { cbSum += cbL; crSum += crL; cW += 1f }
+                        if (abs(y5 - cy) < chromaEdgeThresh) { cbSum += cbR; crSum += crR; cW += 1f }
+                        if (abs(y1 - cy) < chromaEdgeThresh) { cbSum += cbU; crSum += crU; cW += 1f }
+                        if (abs(y7 - cy) < chromaEdgeThresh) { cbSum += cbD; crSum += crD; cW += 1f }
 
                         var cleanCb = cbSum / cW
                         var cleanCr = crSum / cW
