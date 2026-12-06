@@ -130,7 +130,7 @@ fun PixelSettingsSheet(
                         fontSize = 12.sp
                     )
                     Text(
-                        text = "Night Engine: ${if (it.supportsRawSensor) "RAW10/12 Tuyến tính" else "Linear 6-Frame Long-Exp"} • GPU 3DNR${if (it.supportsLowLightBoostApi35) " • LowLight API35" else ""}",
+                        text = "Night & Depth: ${if (it.supportsRawSensor) "RAW10/12" else "YUV Direct"} • GPU 3DNR • ${if (it.depthAuxCameraId != null) "GC02M1 Depth HAL (#${it.depthAuxCameraId})" else "Hybrid AI-Depth"}",
                         color = PixelColors.PixelAmber,
                         fontSize = 11.5.sp
                     )

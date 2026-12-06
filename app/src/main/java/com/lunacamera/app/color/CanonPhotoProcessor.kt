@@ -135,15 +135,21 @@ object CanonPhotoProcessor {
                 bitmap = ensureMutable(rotated)
             }
 
-            // Stage 1: v21.1 Smart-Skip 5x5 Guided Denoiser (skips heavy pass in bright daylight ISO <= 120 for ~150ms faster save!)
+            // Stage 1: v22.0 Depth-Guided 5x5 Denoiser (GC02M1 + AI Depth separates subject vs background!)
             val isLowLight = options.isNightSight || options.capturedIso >= 600
+            val needDepthDenoise = (options.capturedIso >= 240 || options.isNightSight || options.applyBokehBlur || options.applyPortraitEnhancement)
+            val depthMap = if (needDepthDenoise) {
+                DepthAssistedEngine.buildDepthMap(bitmap, options.focusPointNormalizedX, options.focusPointNormalizedY)
+            } else null
+
             if (options.capturedIso > 120 || options.isNightSight) {
                 MultiScaleGuidedDenoiser.denoiseInPlace(
                     bitmap = bitmap,
                     capturedIso = options.capturedIso,
                     lumaScale = options.sensorLumaDenoiseScale,
                     chromaScale = options.sensorChromaDenoiseScale,
-                    isNightMode = isLowLight
+                    isNightMode = isLowLight,
+                    depthMap = depthMap
                 )
             }
 

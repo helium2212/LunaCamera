@@ -39,7 +39,8 @@ data class ResolvedCameraTopology(
     val supportsLowLightBoostApi35: Boolean,
     val postRawSensitivityBoostRange: Range<Int>?,
     val sensorWhiteLevel: Int,
-    val sensorCfaPattern: Int
+    val sensorCfaPattern: Int,
+    val depthAuxCameraId: String?
 )
 
 object CameraDeviceResolver {
@@ -131,6 +132,15 @@ object CameraDeviceResolver {
         val minFocus = mainChars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
         val evRange = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
         val evStep = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.25f
+        // Detect 2MP auxiliary Depth Sensor (e.g. GalaxyCore GC02M1 on iQOO Z10x) if exposed by HAL
+        val depthAuxId = backCandidates.firstOrNull { (id, c) ->
+            if (id == mainBackId || id == bestUltraWideId) return@firstOrNull false
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+            val maxMp = (sizes.maxOfOrNull { it.width.toLong() * it.height.toLong() } ?: 0L)
+            maxMp in 1_000_000L..3_200_000L
+        }?.first
+
         val focalLen = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
         val widestAperture = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.minOrNull() ?: 1.8f
 
@@ -182,7 +192,8 @@ object CameraDeviceResolver {
             supportsLowLightBoostApi35 = supportsLowLightBoost,
             postRawSensitivityBoostRange = postRawBoostRange,
             sensorWhiteLevel = whiteLevel,
-            sensorCfaPattern = cfaPattern
+            sensorCfaPattern = cfaPattern,
+            depthAuxCameraId = depthAuxId
         )
     }
 

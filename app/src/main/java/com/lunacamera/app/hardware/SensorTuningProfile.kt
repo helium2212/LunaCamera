@@ -105,23 +105,27 @@ data class SensorTuningProfile(
 
                 SupportedHardwareTier.VIVO_IQOO_Z10X_CN -> when {
                     isFrontCamera -> SensorTuningProfile(
-                        sensorIdLabel = "iQOO Z10x Front 8MP (f/2.05)",
+                        // Dedicated OmniVision OV08D10 (8MP 3264x2448, 1/4 inch, 1.12um, f/2.05, 1080p@30fps):
+                        // - 1.12um pixels on f/2.05 -> clean skin-safe luma denoise (0.86x) + strong chroma denoise (1.52x)
+                        // - Soft highlight knee (0.72) + -1.65 EV HDR to protect backlit windows behind selfies
+                        // - Canon Portrait warm rose-peach (1.065x) + subtle green trim (0.988x) for natural skin tones
+                        sensorIdLabel = "OmniVision OV08D10 Front 8MP (1/4 inch 1.12um f/2.05)",
                         allowMultiFrameMerge = false,
-                        lumaDenoiseScale = 0.82f,
-                        chromaDenoiseScale = 1.42f,
-                        photoSharpenScale = 0.74f,
-                        clarityScale = 0.88f,
-                        dehazeScale = 0.95f,
-                        canonWarmthBias = 1.07f,
-                        greenCastTrim = 0.990f,
-                        highlightShoulderKnee = 0.73f,
-                        shadowChromaSuppressThreshold = 64,
+                        lumaDenoiseScale = 0.86f,
+                        chromaDenoiseScale = 1.52f,
+                        photoSharpenScale = 0.72f,
+                        clarityScale = 0.84f,
+                        dehazeScale = 0.94f,
+                        canonWarmthBias = 1.065f,
+                        greenCastTrim = 0.988f,
+                        highlightShoulderKnee = 0.72f,
+                        shadowChromaSuppressThreshold = 66,
                         sharpenNoiseGateOffset = 2,
-                        hdrUnderExposureEv = 1.6f,
-                        videoCasScale = 0.88f,
-                        videoShadowLift = 0.18f,
-                        videoHighlightRollBoost = 0.06f,
-                        videoTemporal3dnrIsoThreshold = 160,
+                        hdrUnderExposureEv = 1.65f,
+                        videoCasScale = 0.84f,
+                        videoShadowLift = 0.20f,
+                        videoHighlightRollBoost = 0.07f,
+                        videoTemporal3dnrIsoThreshold = 150,
                         afMeteringPaddingRatio = 0.22f
                     )
                     else -> SensorTuningProfile(

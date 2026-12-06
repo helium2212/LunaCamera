@@ -86,7 +86,7 @@ data class DeviceProfile(
                     tier = SupportedHardwareTier.VIVO_IQOO_Z10X_CN,
                     displayName = "iQOO Z10x 5G CN (OriginOS 5)",
                     socName = "MediaTek Dimensity 7300 (MT6878)",
-                    mainSensorName = "Samsung ISOCELL JN1 50MP (1/2.76 inch 0.64µm Tetrapixel f/1.8) • No UW",
+                    mainSensorName = "ISOCELL JN1 50MP + GC02M1 2MP Depth + OV08D10 8MP Front",
                     maxFullResMegapixels = 50,
                     standardPhotoMegapixels = 12,
                     hasUltraWideCamera = false,

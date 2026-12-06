@@ -31,8 +31,9 @@ object MultiScaleGuidedDenoiser {
         capturedIso: Int,
         lumaScale: Float,
         chromaScale: Float,
-        isNightMode: Boolean
-    ) = coroutineScope {
+        isNightMode: Boolean,
+        depthMap: DepthMap? = null
+    ): Unit = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 16 || h < 16) return@coroutineScope
@@ -204,10 +205,18 @@ object MultiScaleGuidedDenoiser {
                             yL2 * yL2 + yR2 * yR2 + yU2 * yU2 + yD2 * yD2) * (1f / 13f)
                         val localVar = (meanY2 - meanY * meanY).coerceAtLeast(0f)
 
-                        // Shadow-adaptive noise variance: dark pixels carry higher Poisson shot noise
+                        // Shadow-adaptive + Depth-Guided noise variance (v22.0):
+                        // Background (fg -> 0) gets +55% cleaner denoising; foreground subject (fg -> 1) stays razor-sharp!
+                        val depthFactor = if (depthMap != null) {
+                            val dmY = (y * depthMap.height) / h
+                            val dmX = (x * depthMap.width) / w
+                            val fg = depthMap.foregroundConfidence[(dmY * depthMap.width + dmX).coerceIn(0, depthMap.foregroundConfidence.lastIndex)]
+                            // fg = 1.0 -> 0.85x (crisp subject); fg = 0.0 -> 1.55x (ultra-clean background!)
+                            1.55f - 0.70f * fg
+                        } else 1.0f
+
                         val darkness = (1f - meanY / 255f).coerceIn(0f, 1f)
-                        val adaptiveEps = baseEps * (1f + 0.95f * darkness * darkness)
-                        // Guided filter coefficient a in [0..1]: flat regions -> 0 (smooth), edges -> 1 (sharp!)
+                        val adaptiveEps = baseEps * depthFactor * (1f + 0.95f * darkness * darkness)
                         val a = localVar / (localVar + adaptiveEps)
                         val cleanY = a * cy + (1f - a) * meanY
 
