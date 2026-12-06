@@ -332,22 +332,29 @@ class LunaGlVideoRenderer {
      * 2. Applies center-crop scale so camera aspect (4:3 or 16:9) fills the 20:9 display with ZERO stretching.
      * 3. Mirrors horizontally in screen space for natural front-camera selfie preview.
      */
+    private fun isTexMatrixAlreadyRotated90(): Boolean {
+        // When Camera2 HAL / SurfaceTexture bakes the 90/270 deg sensor rotation into texMatrix,
+        // the off-diagonal terms [1] and [4] are +/-1 while [0] and [5] are 0.
+        return kotlin.math.abs(texMatrix[1]) > 0.5f && kotlin.math.abs(texMatrix[4]) > 0.5f
+    }
+
     private fun buildPreviewMvpMatrix(outMvp: FloatArray) {
         val rot = ((sensorOrientationDeg % 360) + 360) % 360
         val rotated90or270 = (rot == 90 || rot == 270)
+        val texAlreadyRotated = isTexMatrixAlreadyRotated90()
 
+        // True upright portrait aspect of the camera image (e.g. 1080/1440 = 0.75 for 4:3)
         val uprightW = if (rotated90or270) streamBufferHeight.toFloat() else streamBufferWidth.toFloat()
         val uprightH = if (rotated90or270) streamBufferWidth.toFloat() else streamBufferHeight.toFloat()
         val imageAspect = (uprightW / uprightH).coerceAtLeast(0.1f)
         val viewAspect = (previewWidth.toFloat() / previewHeight.toFloat()).coerceAtLeast(0.1f)
 
+        // Exact center-crop scale factors in upright screen space -> ZERO stretching!
         var scaleX = 1f
         var scaleY = 1f
         if (imageAspect > viewAspect) {
-            // Camera image is wider than screen -> expand horizontally for crisp center-crop
             scaleX = imageAspect / viewAspect
         } else {
-            // Camera image is taller than screen -> expand vertically
             scaleY = viewAspect / imageAspect
         }
 
@@ -357,14 +364,17 @@ class LunaGlVideoRenderer {
         } else {
             Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
         }
-        // Negative angle in OpenGL Z-axis = clockwise rotation (90 deg sensor -> upright portrait)
-        Matrix.rotateM(outMvp, 0, -rot.toFloat(), 0f, 0f, 1f)
+
+        // Only apply manual rotation if SurfaceTexture's texMatrix did NOT already rotate the buffer!
+        if (!texAlreadyRotated && rotated90or270) {
+            Matrix.rotateM(outMvp, 0, -rot.toFloat(), 0f, 0f, 1f)
+        }
     }
 
     /**
      * Computes exact MVP transform for the MediaRecorder hardware encoder surface:
-     * Keeps landscape camera buffer orientation (0 deg) so MP4 orientationHint rotates it cleanly,
-     * while preserving exact aspect ratio if buffer and encoder sizes ever differ slightly.
+     * Ensures the frame written into the landscape encoder surface (e.g. 1920x1080 / 3840x2160)
+     * is un-rotated landscape matching MediaRecorder.setOrientationHint().
      */
     private fun buildRecorderMvpMatrix(outMvp: FloatArray) {
         val bufAspect = (streamBufferWidth.toFloat() / streamBufferHeight.toFloat()).coerceAtLeast(0.1f)
@@ -380,6 +390,12 @@ class LunaGlVideoRenderer {
 
         Matrix.setIdentityM(outMvp, 0)
         Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
+
+        // If SurfaceTexture pre-rotated the frame to portrait, un-rotate back to landscape for the encoder
+        if (isTexMatrixAlreadyRotated90()) {
+            val rot = ((sensorOrientationDeg % 360) + 360) % 360
+            Matrix.rotateM(outMvp, 0, rot.toFloat(), 0f, 0f, 1f)
+        }
     }
 
     private fun renderFrame() {
