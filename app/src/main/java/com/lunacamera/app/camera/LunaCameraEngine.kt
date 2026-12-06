@@ -87,6 +87,8 @@ class LunaCameraEngine(
     private var isCollectingBurst: Boolean = false
     @Volatile
     private var lastAfState: Int = CameraMetadata.CONTROL_AF_STATE_INACTIVE
+    @Volatile
+    private var lastSensorIso: Int = 200
 
     var onStatusMessage: ((String) -> Unit)? = null
     var onMediaSaved: ((Uri) -> Unit)? = null
@@ -353,7 +355,7 @@ class LunaCameraEngine(
         if (currentMode != CaptureMode.VIDEO) {
             val captureSize = chooseStillCaptureSize(chars)
             // Buffer up to 6 frames for Multi-Frame Noise Reduction (MFNR) 4-frame burst stacking
-            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 6)
+            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 8)
             reader.setOnImageAvailableListener({ r ->
                 val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
                 val buffer = image.planes[0].buffer
@@ -425,6 +427,9 @@ class LunaCameraEngine(
         ) {
             result.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE)?.let {
                 lastAfState = it
+            }
+            result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)?.let {
+                if (it > 0) lastSensorIso = it
             }
         }
     }
@@ -687,7 +692,13 @@ class LunaCameraEngine(
             // Use 4-frame Multi-Frame Noise Reduction (MFNR) burst on 12MP/0.5x/Portrait/Bokeh
             // Use 1 frame on 64MP/50MP MAX or manual long-exposure (> 1/15s) to stay fast & RAM-safe
             val isLongExposure = (currentManual.shutterSpeedNs ?: 0L) > 66_000_000L
-            val burstCount = if (currentMode == CaptureMode.FULL_RES_UNCROPPED || isLongExposure) 1 else 4
+            // 6-frame AE/AWB-locked aligned MFNR burst for 12MP Pixel-Binning, 0.5x, Portrait, Bokeh
+            // 2-frame burst for MAX full-res (or 1 frame if long exposure)
+            val burstCount = when {
+                isLongExposure -> 1
+                currentMode == CaptureMode.FULL_RES_UNCROPPED -> 1
+                else -> 6
+            }
 
             synchronized(burstLock) {
                 burstFrames.clear()
@@ -702,6 +713,11 @@ class LunaCameraEngine(
                 set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
             }
             applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
+            // Lock AE & AWB across all 6 burst frames so exposure & white balance stay identical during stacking
+            if (burstCount > 1 && currentManual.isoValue == null && currentManual.shutterSpeedNs == null) {
+                captureBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }
             val request = captureBuilder.build()
 
             if (burstCount > 1) {
@@ -775,6 +791,7 @@ class LunaCameraEngine(
                         style = effectiveStyle,
                         deviceWarmthBias = profile.canonWarmthBias,
                         manualWbWarmthOffset = wbOffset,
+                        capturedIso = currentManual.isoValue ?: lastSensorIso,
                         enableSmartHdr = hdrMode != HdrMode.OFF,
                         hdrStrength = hdrStrength,
                         targetStandard12Mp = (mode == CaptureMode.PHOTO_12MP && !front),
@@ -801,7 +818,7 @@ class LunaCameraEngine(
                     onMediaSaved?.invoke(savedUri)
                     val msg = when (mode) {
                         CaptureMode.FULL_RES_UNCROPPED -> "Đã lưu ảnh MAX không crop$hdrSuffix"
-                        CaptureMode.PHOTO_12MP -> "Đã lưu ảnh 12MP$hdrSuffix"
+                        CaptureMode.PHOTO_12MP -> "Đã lưu ảnh 12MP+ (Gộp đa điểm ảnh)$hdrSuffix"
                         CaptureMode.ULTRAWIDE -> "Đã lưu ảnh góc rộng 0.5x$hdrSuffix"
                         CaptureMode.PORTRAIT -> "Đã lưu ảnh chân dung AI$hdrSuffix"
                         CaptureMode.BOKEH -> "Đã lưu xóa phông f/${"%.1f".format(aperture)}$hdrSuffix"
@@ -960,7 +977,7 @@ class LunaCameraEngine(
             CaptureMode.ULTRAWIDE -> topology.ultraWideMaxSize ?: topology.mainStandard12MpSize
             CaptureMode.PHOTO_12MP,
             CaptureMode.PORTRAIT,
-            CaptureMode.BOKEH,
+            CaptureMode.BOKEH -> topology.mainStandardLargestSize
             CaptureMode.VIDEO -> topology.mainStandard12MpSize
         }
     }

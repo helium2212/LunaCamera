@@ -169,8 +169,14 @@ fun LumiaModeControlsPanel(
             ) {
                 uiState.availableModes.forEach { mode ->
                     val selected = mode == uiState.currentMode
+                    val actualMaxMp = uiState.topology?.mainFullResSize?.let { sz ->
+                        ((sz.width.toLong() * sz.height.toLong()) / 1_000_000.0).let { mp ->
+                            if (mp >= 10.0) "${kotlin.math.round(mp).toInt()}MP" else "${"%.1f".format(mp)}MP"
+                        }
+                    } ?: "${uiState.deviceProfile.maxFullResMegapixels}MP"
                     val label = when (mode) {
-                        CaptureMode.FULL_RES_UNCROPPED -> "${uiState.deviceProfile.maxFullResMegapixels}MP"
+                        CaptureMode.PHOTO_12MP -> "12MP+"
+                        CaptureMode.FULL_RES_UNCROPPED -> "$actualMaxMp MAX"
                         else -> mode.shortLabel
                     }
                     Column(

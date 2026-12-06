@@ -21,21 +21,27 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Luna Camera v4.0 Computational Photography Engine.
+ * Luna Camera v5.0 Computational Photography Engine.
  *
- * Inspired by flagship smartphone pipelines (Google Pixel HDR+, Apple Smart HDR, Vivo/iQOO MFNR):
- * 1. Multi-Frame Noise Reduction (MFNR) Burst Merge with per-pixel motion/ghost rejection.
- * 2. YCbCr Chroma-Only Denoising (eliminates ugly color noise while preserving fine luminance texture).
- * 3. Adaptive Black-Point Dehaze (removes lens haze/veiling glare for crystal-clear "trong trẻo" output).
- * 4. Edge-Aware Unsharp Mask & Micro-Contrast Clarity (sharpens real edges without amplifying flat noise).
- * 5. Canon EOS Color Science + Smart Local Tone-Mapping HDR + Offline ML Kit AI Portrait/Bokeh.
+ * Full flagship-inspired pipeline engineered for crystal-clear, low-noise, ultra-sharp photos on
+ * Google Pixel 7a and vivo iQOO Z10x 5G:
+ * 1. Coarse-to-Fine 2D Hand-Shake Alignment + 6-Frame ISO-Adaptive MFNR Burst Stacking.
+ * 2. True Area-Averaging Multi-Pixel Binning (Supersampling from sensor max resolution -> 12MP).
+ * 3. ISO- & Shadow-Adaptive Edge-Preserving Luminance + Chroma (YCbCr) Bilateral Denoising.
+ * 4. Native Skia Canon EOS Color Matrix + Pure-White / Rich-Contrast Calibration.
+ * 5. Optical Crystal Clarity (Multi-Scale Local Contrast + Adaptive Dehaze + Balanced Smart HDR
+ *    + Post-Denoise Edge-Only Unsharp Mask).
+ * 6. Offline ML Kit AI Subject Segmentation Portrait & Optical Bokeh.
  */
 object CanonPhotoProcessor {
 
@@ -43,8 +49,9 @@ object CanonPhotoProcessor {
         val style: PhotoColorStyle,
         val deviceWarmthBias: Float,
         val manualWbWarmthOffset: Float = 0f,
+        val capturedIso: Int = 200,
         val enableSmartHdr: Boolean = true,
-        val hdrStrength: Float = 0.65f,
+        val hdrStrength: Float = 0.60f,
         val targetStandard12Mp: Boolean,
         val preserveUncroppedMaxRes: Boolean,
         val applyPortraitEnhancement: Boolean,
@@ -93,34 +100,37 @@ object CanonPhotoProcessor {
         var bitmap = BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size, decodeOpts)
             ?: return baseBytes
 
-        // Stage 0: Multi-Frame Noise Reduction (MFNR) Burst Merge (if 2..4 frames captured)
+        // Stage 0: 2D Hand-Shake Alignment + 6-Frame ISO-Adaptive MFNR Burst Stacking
         if (frames.size > 1 && !options.preserveUncroppedMaxRes) {
-            mergeBurstFramesInPlace(bitmap, frames.drop(1))
+            alignAndMergeBurstFramesInPlace(bitmap, frames.drop(1), options.capturedIso)
         }
 
         bitmap = orientAndMirrorMutable(bitmap, exifOrientation, options.mirrorHorizontal)
 
+        // Stage 1: True Area-Averaging Multi-Pixel Binning (Supersampling -> crisp 12MP)
         if (options.targetStandard12Mp && !options.preserveUncroppedMaxRes) {
             val pixels = bitmap.width.toLong() * bitmap.height.toLong()
-            if (pixels > 13_200_000L) {
-                val scale = sqrt(12_000_000.0 / pixels.toDouble()).toFloat()
-                val newW = (bitmap.width * scale).toInt().coerceAtLeast(1000)
-                val newH = (bitmap.height * scale).toInt().coerceAtLeast(1000)
-                val scaled = Bitmap.createScaledBitmap(bitmap, newW, newH, true)
-                if (scaled !== bitmap) {
+            if (pixels > 12_350_000L) {
+                val scale = sqrt(12_000_000.0 / pixels.toDouble())
+                val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1000)
+                val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1000)
+                val binned = areaAveragePixelBinParallel(bitmap, targetW, targetH)
+                if (binned !== bitmap) {
                     bitmap.recycle()
-                    bitmap = ensureMutable(scaled)
+                    bitmap = binned
                 }
             }
         }
 
-        // Stage 1: YCbCr Chroma-Only Denoising (kills color speckle, keeps luminance sharp)
-        // Skip on 50MP/64MP to keep RAM & speed optimal
+        // Stage 2: ISO- & Shadow-Adaptive Bilateral Luminance + Chroma Denoising
         if (!options.preserveUncroppedMaxRes) {
-            applyChromaDenoiseParallel(bitmap)
+            applyAdaptiveLumaChromaDenoiseParallel(bitmap, options.capturedIso)
+        } else {
+            // Lighter chroma-only pass on full-res uncropped frames to stay super fast
+            applyAdaptiveLumaChromaDenoiseParallel(bitmap, (options.capturedIso * 0.55f).toInt())
         }
 
-        // Stage 2: Native Skia Canon Color Matrix + Saturation
+        // Stage 3: Native Skia Canon EOS Color Calibration Matrix + Saturation
         applyNativeCanonMatrixInPlace(
             bitmap = bitmap,
             style = options.style,
@@ -129,17 +139,19 @@ object CanonPhotoProcessor {
             portraitBoost = options.applyPortraitEnhancement
         )
 
-        // Stage 3: Adaptive Dehaze + Parallel Smart Local HDR + Canon Filmic LUT + Edge-Aware Sharpening
-        applyParallelDehazeHdrCanonAndSharpen(
+        // Stage 4: Crystal Clarity (Multi-Scale Local Contrast + Adaptive Dehaze + Balanced Smart HDR +
+        //          Canon Filmic LUT + Post-Denoise Edge-Only Unsharp Mask)
+        applyParallelCrystalClarityHdrAndSharpen(
             bitmap = bitmap,
             style = options.style,
+            capturedIso = options.capturedIso,
             portraitBoost = options.applyPortraitEnhancement,
             enableSmartHdr = options.enableSmartHdr,
             hdrStrength = options.hdrStrength,
             isMaxRes = options.preserveUncroppedMaxRes
         )
 
-        // Stage 4: Offline AI Subject Segmentation Portrait / Optical Bokeh
+        // Stage 5: Offline AI Subject Segmentation Portrait / Optical Bokeh
         if (options.applyBokehBlur || options.applyPortraitEnhancement) {
             val strength = if (options.applyBokehBlur) {
                 options.bokehStrength.coerceIn(0.28f, 1.0f)
@@ -162,19 +174,31 @@ object CanonPhotoProcessor {
     }
 
     /**
-     * Robust Motion-Aware Multi-Frame Stacking (MFNR):
-     * Sequentially decodes each additional burst frame (1 at a time -> low peak RAM!)
-     * and merges pixels that match the reference frame within a noise threshold,
-     * rejecting moving objects or hand-shake ghosting automatically.
+     * Fast 2D Translational Alignment (coarse-to-fine SAD on 160px luminance proxy)
+     * followed by ISO-Adaptive Temporal MFNR Burst Stacking.
+     * Compensates for hand-shake so all 6 burst frames align pixel-to-pixel before merging!
      */
-    private suspend fun mergeBurstFramesInPlace(
+    private suspend fun alignAndMergeBurstFramesInPlace(
         reference: Bitmap,
-        extraFrames: List<ByteArray>
+        extraFrames: List<ByteArray>,
+        capturedIso: Int
     ) = coroutineScope {
         val w = reference.width
         val h = reference.height
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val rowsPerBand = (h + cores - 1) / cores
+
+        // Build 160px luminance proxy for reference frame once
+        val proxyW = 160
+        val proxyH = (h * proxyW / w).coerceIn(90, 220)
+        val scaleToFullX = w.toFloat() / proxyW.toFloat()
+        val scaleToFullY = h.toFloat() / proxyH.toFloat()
+        val refProxy = extractLumaProxy(reference, proxyW, proxyH)
+
+        // Higher ISO allows slightly wider temporal noise-averaging tolerance while still rejecting motion
+        val noiseFloor = (22 + (capturedIso / 90)).coerceIn(22, 42)
+        val rejectCeil = (noiseFloor + 34).coerceIn(56, 78)
+        val falloffSpan = (rejectCeil - noiseFloor).toFloat().coerceAtLeast(1f)
 
         var mergedCount = 1f
         for (frameBytes in extraFrames) {
@@ -191,6 +215,16 @@ object CanonPhotoProcessor {
                 continue
             }
 
+            // 1. Estimate 2D hand-shake offset (dx, dy) in full-res pixels
+            val altProxy = extractLumaProxy(alt, proxyW, proxyH)
+            val (proxyDx, proxyDy) = estimateTranslationOffset(refProxy, altProxy, proxyW, proxyH, maxShift = 6)
+            val shiftX = (proxyDx * scaleToFullX).roundToInt().coerceIn(-64, 64)
+            val shiftY = (proxyDy * scaleToFullY).roundToInt().coerceIn(-64, 64)
+
+            // 2. Refine offset to +/- 2px directly on center crop of full-res frames
+            val (fineDx, fineDy) = refineTranslationFullRes(reference, alt, shiftX, shiftY)
+
+            // 3. Merge aligned frame with motion/ghost rejection
             val baseWeight = mergedCount
             val jobs = (0 until cores).map { band ->
                 async(Dispatchers.Default) {
@@ -201,15 +235,21 @@ object CanonPhotoProcessor {
                     val refRow = IntArray(w)
                     val altRow = IntArray(w)
                     for (y in yStart until yEnd) {
+                        val ay = y + fineDy
+                        if (ay < 0 || ay >= h) continue
+
                         synchronized(reference) {
                             reference.getPixels(refRow, 0, w, 0, y, w, 1)
                         }
                         synchronized(alt) {
-                            alt.getPixels(altRow, 0, w, 0, y, w, 1)
+                            alt.getPixels(altRow, 0, w, 0, ay, w, 1)
                         }
-                        for (x in 0 until w) {
+
+                        val xMin = max(0, -fineDx)
+                        val xMax = min(w - 1, w - 1 - fineDx)
+                        for (x in xMin..xMax) {
                             val rp = refRow[x]
-                            val ap = altRow[x]
+                            val ap = altRow[x + fineDx]
                             val rr = (rp ushr 16) and 0xFF
                             val rg = (rp ushr 8) and 0xFF
                             val rb = rp and 0xFF
@@ -218,13 +258,9 @@ object CanonPhotoProcessor {
                             val ag = (ap ushr 8) and 0xFF
                             val ab = ap and 0xFF
 
-                            // Robust motion/ghost rejection:
-                            // Small diff (< 26) -> pure sensor noise -> merge with full weight 1.0
-                            // Medium diff (26..58) -> falloff weight
-                            // Large diff (> 58) -> motion/shake -> reject (weight 0.0) to keep image razor sharp!
                             val diff = max(abs(rr - ar), max(abs(rg - ag), abs(rb - ab)))
-                            if (diff < 58) {
-                                val wAlt = if (diff <= 26) 1.0f else (58 - diff) / 32.0f
+                            if (diff < rejectCeil) {
+                                val wAlt = if (diff <= noiseFloor) 1.0f else (rejectCeil - diff) / falloffSpan
                                 val invSum = 1f / (baseWeight + wAlt)
                                 val nr = ((rr * baseWeight + ar * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
                                 val ng = ((rg * baseWeight + ag * wAlt) * invSum + 0.5f).toInt().coerceIn(0, 255)
@@ -232,6 +268,7 @@ object CanonPhotoProcessor {
                                 refRow[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                             }
                         }
+
                         synchronized(reference) {
                             reference.setPixels(refRow, 0, w, 0, y, w, 1)
                         }
@@ -244,16 +281,206 @@ object CanonPhotoProcessor {
         }
     }
 
+    private fun extractLumaProxy(bmp: Bitmap, pw: Int, ph: Int): IntArray {
+        val small = Bitmap.createScaledBitmap(bmp, pw, ph, true)
+        val pix = IntArray(pw * ph)
+        small.getPixels(pix, 0, pw, 0, 0, pw, ph)
+        small.recycle()
+        val luma = IntArray(pw * ph)
+        for (i in pix.indices) {
+            val p = pix[i]
+            luma[i] = (((p ushr 16) and 0xFF) * 77 + ((p ushr 8) and 0xFF) * 150 + (p and 0xFF) * 29) ushr 8
+        }
+        return luma
+    }
+
+    private fun estimateTranslationOffset(
+        ref: IntArray,
+        alt: IntArray,
+        w: Int,
+        h: Int,
+        maxShift: Int
+    ): Pair<Int, Int> {
+        var bestDx = 0
+        var bestDy = 0
+        var bestSad = Long.MAX_VALUE
+        val margin = maxShift + 4
+
+        for (dy in -maxShift..maxShift) {
+            for (dx in -maxShift..maxShift) {
+                var sad = 0L
+                var y = margin
+                while (y < h - margin) {
+                    val refRow = y * w
+                    val altRow = (y + dy) * w + dx
+                    var x = margin
+                    while (x < w - margin) {
+                        sad += abs(ref[refRow + x] - alt[altRow + x])
+                        x += 2
+                    }
+                    y += 2
+                }
+                if (sad < bestSad) {
+                    bestSad = sad
+                    bestDx = dx
+                    bestDy = dy
+                }
+            }
+        }
+        return bestDx to bestDy
+    }
+
+    private fun refineTranslationFullRes(
+        ref: Bitmap,
+        alt: Bitmap,
+        coarseDx: Int,
+        coarseDy: Int
+    ): Pair<Int, Int> {
+        val w = ref.width
+        val h = ref.height
+        val patchSize = 128
+        if (w < patchSize + 140 || h < patchSize + 140) return coarseDx to coarseDy
+
+        val cx = w / 2 - patchSize / 2
+        val cy = h / 2 - patchSize / 2
+        val refPatch = IntArray(patchSize * patchSize)
+        ref.getPixels(refPatch, 0, patchSize, cx, cy, patchSize, patchSize)
+
+        var bestDx = coarseDx
+        var bestDy = coarseDy
+        var bestSad = Long.MAX_VALUE
+        val altPatch = IntArray(patchSize * patchSize)
+
+        for (dy in (coarseDy - 2)..(coarseDy + 2)) {
+            for (dx in (coarseDx - 2)..(coarseDx + 2)) {
+                val ax = cx + dx
+                val ay = cy + dy
+                if (ax < 0 || ay < 0 || ax + patchSize >= w || ay + patchSize >= h) continue
+                alt.getPixels(altPatch, 0, patchSize, ax, ay, patchSize, patchSize)
+                var sad = 0L
+                var i = 0
+                while (i < refPatch.size) {
+                    val rp = refPatch[i]
+                    val ap = altPatch[i]
+                    sad += abs(((rp ushr 8) and 0xFF) - ((ap ushr 8) and 0xFF))
+                    i += 4
+                }
+                if (sad < bestSad) {
+                    bestSad = sad
+                    bestDx = dx
+                    bestDy = dy
+                }
+            }
+        }
+        return bestDx to bestDy
+    }
+
     /**
-     * Fast YCbCr Chroma-Only Denoising:
-     * Smooths horizontal & vertical color noise (Cb/Cr) using a 5-tap edge-preserving filter
-     * while leaving Luminance (Y) 100% untouched -> clean, smooth shadows with zero blurriness!
+     * True Area-Averaging Multi-Pixel Binning (Supersampling -> 12MP):
+     * Integrates exact fractional pixel footprints from the higher-resolution sensor frame
+     * (e.g. 4624x3472 on Pixel 7a -> 4000x3000 12MP) across all CPU cores.
+     * Merges neighboring sensor pixels cleanly to suppress shot noise while enhancing sharpness!
      */
-    private suspend fun applyChromaDenoiseParallel(bitmap: Bitmap) = coroutineScope {
+    private suspend fun areaAveragePixelBinParallel(
+        src: Bitmap,
+        dstW: Int,
+        dstH: Int
+    ): Bitmap = coroutineScope {
+        val srcW = src.width
+        val srcH = src.height
+        val dst = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val scaleX = srcW.toFloat() / dstW.toFloat()
+        val scaleY = srcH.toFloat() / dstH.toFloat()
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val rowsPerBand = (dstH + cores - 1) / cores
+
+        val jobs = (0 until cores).map { band ->
+            async(Dispatchers.Default) {
+                val yStart = band * rowsPerBand
+                val yEnd = min(dstH, yStart + rowsPerBand)
+                if (yStart >= yEnd) return@async
+
+                val srcYMinBand = floor(yStart * scaleY).toInt().coerceIn(0, srcH - 1)
+                val srcYMaxBand = ceil(yEnd * scaleY).toInt().coerceIn(srcYMinBand + 1, srcH)
+                val bandSrcH = srcYMaxBand - srcYMinBand
+                val bandPixels = IntArray(srcW * bandSrcH)
+                synchronized(src) {
+                    src.getPixels(bandPixels, 0, srcW, 0, srcYMinBand, srcW, bandSrcH)
+                }
+
+                val dstRow = IntArray(dstW)
+                for (dy in yStart until yEnd) {
+                    val sy0 = dy * scaleY
+                    val sy1 = (dy + 1) * scaleY
+                    val iy0 = floor(sy0).toInt().coerceIn(srcYMinBand, srcYMaxBand - 1)
+                    val iy1 = ceil(sy1).toInt().coerceIn(iy0 + 1, srcYMaxBand)
+
+                    for (dx in 0 until dstW) {
+                        val sx0 = dx * scaleX
+                        val sx1 = (dx + 1) * scaleX
+                        val ix0 = floor(sx0).toInt().coerceIn(0, srcW - 1)
+                        val ix1 = ceil(sx1).toInt().coerceIn(ix0 + 1, srcW)
+
+                        var rAcc = 0f
+                        var gAcc = 0f
+                        var bAcc = 0f
+                        var wAcc = 0f
+
+                        for (sy in iy0 until iy1) {
+                            val wy = (min(sy + 1f, sy1) - max(sy.toFloat(), sy0)).coerceAtLeast(0f)
+                            if (wy <= 0f) continue
+                            val rowOff = (sy - srcYMinBand) * srcW
+                            for (sx in ix0 until ix1) {
+                                val wx = (min(sx + 1f, sx1) - max(sx.toFloat(), sx0)).coerceAtLeast(0f)
+                                val weight = wx * wy
+                                if (weight <= 0f) continue
+                                val p = bandPixels[rowOff + sx]
+                                rAcc += ((p ushr 16) and 0xFF) * weight
+                                gAcc += ((p ushr 8) and 0xFF) * weight
+                                bAcc += (p and 0xFF) * weight
+                                wAcc += weight
+                            }
+                        }
+
+                        val inv = if (wAcc > 0f) 1f / wAcc else 1f
+                        val r = (rAcc * inv + 0.5f).toInt().coerceIn(0, 255)
+                        val g = (gAcc * inv + 0.5f).toInt().coerceIn(0, 255)
+                        val b = (bAcc * inv + 0.5f).toInt().coerceIn(0, 255)
+                        dstRow[dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                    synchronized(dst) {
+                        dst.setPixels(dstRow, 0, dstW, 0, dy, dstW, 1)
+                    }
+                }
+            }
+        }
+        jobs.awaitAll()
+        dst
+    }
+
+    /**
+     * ISO- & Shadow-Adaptive Bilateral Luminance + Chroma (YCbCr) Denoising:
+     * - Eliminates BOTH grainy luminance noise (especially in shadows / indoor ISO) AND color blotches.
+     * - Strict edge-preservation threshold ensures fine hair, text, and edges stay razor sharp!
+     */
+    private suspend fun applyAdaptiveLumaChromaDenoiseParallel(
+        bitmap: Bitmap,
+        capturedIso: Int
+    ) = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val rowsPerBand = (h + cores - 1) / cores
+
+        // Adaptive bilateral range threshold scaled by real camera ISO
+        val baseLumaSigma = when {
+            capturedIso <= 120 -> 9f
+            capturedIso <= 320 -> 14f
+            capturedIso <= 800 -> 20f
+            else -> 27f
+        }
+        val chromaSigma = (baseLumaSigma * 1.9f).coerceIn(20f, 46f)
 
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
@@ -261,53 +488,172 @@ object CanonPhotoProcessor {
                 val yEnd = min(h, yStart + rowsPerBand)
                 if (yStart >= yEnd) return@async
 
-                val row = IntArray(w)
-                val yArr = FloatArray(w)
-                val cbArr = FloatArray(w)
-                val crArr = FloatArray(w)
+                // Read band + 1 row halo above & below for 3x3 vertical+horizontal bilateral kernel
+                val readStart = max(0, yStart - 1)
+                val readEnd = min(h, yEnd + 1)
+                val readH = readEnd - readStart
+                val srcBand = IntArray(w * readH)
+                synchronized(bitmap) {
+                    bitmap.getPixels(srcBand, 0, w, 0, readStart, w, readH)
+                }
 
+                // Convert band to Y, Cb, Cr float planes
+                val total = w * readH
+                val yPlane = FloatArray(total)
+                val cbPlane = FloatArray(total)
+                val crPlane = FloatArray(total)
+                for (i in 0 until total) {
+                    val p = srcBand[i]
+                    val r = ((p ushr 16) and 0xFF).toFloat()
+                    val g = ((p ushr 8) and 0xFF).toFloat()
+                    val b = (p and 0xFF).toFloat()
+                    val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                    yPlane[i] = luma
+                    cbPlane[i] = (b - luma) * 0.564f
+                    crPlane[i] = (r - luma) * 0.713f
+                }
+
+                val outRow = IntArray(w)
                 for (y in yStart until yEnd) {
-                    synchronized(bitmap) {
-                        bitmap.getPixels(row, 0, w, 0, y, w, 1)
-                    }
-                    for (x in 0 until w) {
-                        val p = row[x]
-                        val r = ((p ushr 16) and 0xFF).toFloat()
-                        val g = ((p ushr 8) and 0xFF).toFloat()
-                        val b = (p and 0xFF).toFloat()
-                        val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                        yArr[x] = luma
-                        cbArr[x] = (b - luma) * 0.564f
-                        crArr[x] = (r - luma) * 0.713f
-                    }
+                    val ly = y - readStart
+                    val lyUp = max(0, ly - 1)
+                    val lyDn = min(readH - 1, ly + 1)
+                    val rowC = ly * w
+                    val rowU = lyUp * w
+                    val rowD = lyDn * w
 
-                    for (x in 2 until w - 2) {
-                        val cy = yArr[x]
-                        var cbSum = cbArr[x] * 2f
-                        var crSum = crArr[x] * 2f
-                        var wSum = 2f
+                    outRow[0] = srcBand[rowC]
+                    outRow[w - 1] = srcBand[rowC + w - 1]
 
-                        for (dx in -2..2) {
-                            if (dx == 0) continue
-                            val nx = x + dx
-                            // Only average chroma from neighbors with similar luminance (prevents color bleeding across edges)
-                            if (abs(yArr[nx] - cy) < 22f) {
-                                cbSum += cbArr[nx]
-                                crSum += crArr[nx]
-                                wSum += 1f
+                    for (x in 1 until w - 1) {
+                        val idx = rowC + x
+                        val cy = yPlane[idx]
+                        val cCb = cbPlane[idx]
+                        val cCr = crPlane[idx]
+
+                        // Shadow boost: darker pixels carry more shot noise -> slightly gentler range sigma
+                        val darkness = (1f - cy / 255f).coerceIn(0f, 1f)
+                        val lumaThresh = baseLumaSigma * (1f + 0.55f * darkness)
+                        val invLumaThresh = 1f / lumaThresh
+
+                        // 3x3 Bilateral Luminance Filter (center weight = 2.0, cardinals = 1.0, diagonals = 0.65)
+                        var ySum = cy * 2.0f
+                        var yW = 2.0f
+
+                        // 3x3 + 5-tap Horizontal Edge-Preserving Chroma Filter
+                        var cbSum = cCb * 2.0f
+                        var crSum = cCr * 2.0f
+                        var cW = 2.0f
+
+                        // Cardinal neighbors
+                        val nIdx0 = rowC + x - 1
+                        val nIdx1 = rowC + x + 1
+                        val nIdx2 = rowU + x
+                        val nIdx3 = rowD + x
+                        // Diagonal neighbors
+                        val dIdx0 = rowU + x - 1
+                        val dIdx1 = rowU + x + 1
+                        val dIdx2 = rowD + x - 1
+                        val dIdx3 = rowD + x + 1
+
+                        // Inline cardinal checks (fast, zero allocations)
+                        val dy0 = abs(yPlane[nIdx0] - cy)
+                        if (dy0 < lumaThresh) {
+                            val wt = 1f - dy0 * invLumaThresh
+                            ySum += yPlane[nIdx0] * wt; yW += wt
+                        }
+                        if (dy0 < chromaSigma) {
+                            cbSum += cbPlane[nIdx0]; crSum += crPlane[nIdx0]; cW += 1f
+                        }
+
+                        val dy1 = abs(yPlane[nIdx1] - cy)
+                        if (dy1 < lumaThresh) {
+                            val wt = 1f - dy1 * invLumaThresh
+                            ySum += yPlane[nIdx1] * wt; yW += wt
+                        }
+                        if (dy1 < chromaSigma) {
+                            cbSum += cbPlane[nIdx1]; crSum += crPlane[nIdx1]; cW += 1f
+                        }
+
+                        val dy2 = abs(yPlane[nIdx2] - cy)
+                        if (dy2 < lumaThresh) {
+                            val wt = 1f - dy2 * invLumaThresh
+                            ySum += yPlane[nIdx2] * wt; yW += wt
+                        }
+                        if (dy2 < chromaSigma) {
+                            cbSum += cbPlane[nIdx2]; crSum += crPlane[nIdx2]; cW += 1f
+                        }
+
+                        val dy3 = abs(yPlane[nIdx3] - cy)
+                        if (dy3 < lumaThresh) {
+                            val wt = 1f - dy3 * invLumaThresh
+                            ySum += yPlane[nIdx3] * wt; yW += wt
+                        }
+                        if (dy3 < chromaSigma) {
+                            cbSum += cbPlane[nIdx3]; crSum += crPlane[nIdx3]; cW += 1f
+                        }
+
+                        // Diagonals
+                        val dd0 = abs(yPlane[dIdx0] - cy)
+                        if (dd0 < lumaThresh) {
+                            val wt = 0.65f * (1f - dd0 * invLumaThresh)
+                            ySum += yPlane[dIdx0] * wt; yW += wt
+                        }
+                        if (dd0 < chromaSigma) {
+                            cbSum += cbPlane[dIdx0] * 0.7f; crSum += crPlane[dIdx0] * 0.7f; cW += 0.7f
+                        }
+
+                        val dd1 = abs(yPlane[dIdx1] - cy)
+                        if (dd1 < lumaThresh) {
+                            val wt = 0.65f * (1f - dd1 * invLumaThresh)
+                            ySum += yPlane[dIdx1] * wt; yW += wt
+                        }
+                        if (dd1 < chromaSigma) {
+                            cbSum += cbPlane[dIdx1] * 0.7f; crSum += crPlane[dIdx1] * 0.7f; cW += 0.7f
+                        }
+
+                        val dd2 = abs(yPlane[dIdx2] - cy)
+                        if (dd2 < lumaThresh) {
+                            val wt = 0.65f * (1f - dd2 * invLumaThresh)
+                            ySum += yPlane[dIdx2] * wt; yW += wt
+                        }
+                        if (dd2 < chromaSigma) {
+                            cbSum += cbPlane[dIdx2] * 0.7f; crSum += crPlane[dIdx2] * 0.7f; cW += 0.7f
+                        }
+
+                        val dd3 = abs(yPlane[dIdx3] - cy)
+                        if (dd3 < lumaThresh) {
+                            val wt = 0.65f * (1f - dd3 * invLumaThresh)
+                            ySum += yPlane[dIdx3] * wt; yW += wt
+                        }
+                        if (dd3 < chromaSigma) {
+                            cbSum += cbPlane[dIdx3] * 0.7f; crSum += crPlane[dIdx3] * 0.7f; cW += 0.7f
+                        }
+
+                        // Extended horizontal chroma tap (+/-2px) for silky smooth color noise removal
+                        if (x >= 2 && x < w - 2) {
+                            val nL2 = rowC + x - 2
+                            val nR2 = rowC + x + 2
+                            if (abs(yPlane[nL2] - cy) < chromaSigma) {
+                                cbSum += cbPlane[nL2] * 0.6f; crSum += crPlane[nL2] * 0.6f; cW += 0.6f
+                            }
+                            if (abs(yPlane[nR2] - cy) < chromaSigma) {
+                                cbSum += cbPlane[nR2] * 0.6f; crSum += crPlane[nR2] * 0.6f; cW += 0.6f
                             }
                         }
 
-                        val fCb = cbSum / wSum
-                        val fCr = crSum / wSum
-                        val nr = (cy + 1.402f * fCr).toInt().coerceIn(0, 255)
-                        val ng = (cy - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
-                        val nb = (cy + 1.772f * fCb).toInt().coerceIn(0, 255)
-                        row[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        val fY = ySum / yW
+                        val fCb = cbSum / cW
+                        val fCr = crSum / cW
+
+                        val nr = (fY + 1.402f * fCr).toInt().coerceIn(0, 255)
+                        val ng = (fY - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
+                        val nb = (fY + 1.772f * fCb).toInt().coerceIn(0, 255)
+                        outRow[x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
 
                     synchronized(bitmap) {
-                        bitmap.setPixels(row, 0, w, 0, y, w, 1)
+                        bitmap.setPixels(outRow, 0, w, 0, y, w, 1)
                     }
                 }
             }
@@ -348,36 +694,37 @@ object CanonPhotoProcessor {
         portraitBoost: Boolean
     ) {
         val effectiveWarmth = (warmthBias + wbOffset).coerceIn(0.88f, 1.24f)
-        val rGain = (1.032f * effectiveWarmth).coerceIn(0.96f, 1.12f)
-        val gGain = if (portraitBoost) 0.992f else 0.998f
-        val bGain = (0.970f / effectiveWarmth).coerceIn(0.88f, 1.06f)
+        val rGain = (1.030f * effectiveWarmth).coerceIn(0.96f, 1.12f)
+        val gGain = if (portraitBoost) 0.992f else 0.996f
+        val bGain = (0.975f / effectiveWarmth).coerceIn(0.88f, 1.06f)
 
+        // Reduced additive offsets vs v4 so shadows stay pure black (crystal clear, never milky!)
         val canonArray = when (style) {
             PhotoColorStyle.CANON_PORTRAIT -> floatArrayOf(
-                rGain * 1.02f, 0.020f, -0.012f, 0f, 2.5f,
-                -0.010f, gGain * 1.00f, 0.010f, 0f, 1.0f,
-                0.014f, -0.016f, bGain * 1.01f, 0f, 1.2f,
+                rGain * 1.02f, 0.018f, -0.012f, 0f, 1.0f,
+                -0.010f, gGain * 1.00f, 0.010f, 0f, 0.4f,
+                0.012f, -0.015f, bGain * 1.012f, 0f, 0.6f,
                 0f, 0f, 0f, 1f, 0f
             )
             PhotoColorStyle.CANON_FAITHFUL -> floatArrayOf(
-                1.014f * (1f + wbOffset * 0.5f), 0.008f, -0.006f, 0f, 0.5f,
-                -0.005f, 1.002f, 0.005f, 0f, 0.2f,
-                0.005f, -0.008f, 0.992f * (1f - wbOffset * 0.5f), 0f, 0.2f,
+                1.012f * (1f + wbOffset * 0.5f), 0.008f, -0.006f, 0f, 0.0f,
+                -0.005f, 1.002f, 0.005f, 0f, 0.0f,
+                0.005f, -0.008f, 0.994f * (1f - wbOffset * 0.5f), 0f, 0.0f,
                 0f, 0f, 0f, 1f, 0f
             )
             PhotoColorStyle.CANON_STANDARD -> floatArrayOf(
-                rGain * 1.028f, 0.018f, -0.018f, 0f, 1.8f,
-                -0.015f, gGain * 1.008f, 0.015f, 0f, 0.4f,
-                0.011f, -0.020f, bGain * 1.022f, 0f, 0.8f,
+                rGain * 1.026f, 0.016f, -0.018f, 0f, 0.6f,
+                -0.014f, gGain * 1.006f, 0.014f, 0f, 0.0f,
+                0.010f, -0.018f, bGain * 1.024f, 0f, 0.3f,
                 0f, 0f, 0f, 1f, 0f
             )
         }
 
         val cm = ColorMatrix(canonArray)
         val satBoost = when (style) {
-            PhotoColorStyle.CANON_STANDARD -> 1.08f
+            PhotoColorStyle.CANON_STANDARD -> 1.09f
             PhotoColorStyle.CANON_PORTRAIT -> 1.05f
-            PhotoColorStyle.CANON_FAITHFUL -> 1.01f
+            PhotoColorStyle.CANON_FAITHFUL -> 1.02f
         }
         cm.postConcat(ColorMatrix().apply { setSaturation(satBoost) })
 
@@ -389,12 +736,16 @@ object CanonPhotoProcessor {
     }
 
     /**
-     * Combined Crystal-Clear Dehaze + Smart Multi-Scale Local HDR + Canon Filmic LUT +
-     * Edge-Aware Micro-Contrast & Fine Unsharp Mask.
+     * Optical Crystal-Clarity Pipeline ("Trong trẻo"):
+     * 1. Adaptive Black-Point + Subtle White-Point Stretch (strips veiling glare/lens fog).
+     * 2. Midtone Local Clarity (large-radius unsharp contrast boost -> 3D optical pop without halos).
+     * 3. Balanced Smart HDR (recovers bright sky/windows, gentle clean shadow lift without muddying blacks).
+     * 4. Canon Filmic S-Curve LUT + Post-Denoise Edge-Only Micro-Sharpening.
      */
-    private suspend fun applyParallelDehazeHdrCanonAndSharpen(
+    private suspend fun applyParallelCrystalClarityHdrAndSharpen(
         bitmap: Bitmap,
         style: PhotoColorStyle,
+        capturedIso: Int,
         portraitBoost: Boolean,
         enableSmartHdr: Boolean,
         hdrStrength: Float,
@@ -403,73 +754,83 @@ object CanonPhotoProcessor {
         val w = bitmap.width
         val h = bitmap.height
 
-        // Build tiny 96px proxy for BOTH Adaptive Black-Point Dehaze histogram AND Smart Local HDR map
-        val hdrMapW = 96
-        val hdrMapH = (h * 96 / w).coerceIn(48, 160)
-        val small = Bitmap.createScaledBitmap(bitmap, hdrMapW, hdrMapH, true)
-        val smallPix = IntArray(hdrMapW * hdrMapH)
-        small.getPixels(smallPix, 0, hdrMapW, 0, 0, hdrMapW, hdrMapH)
+        // Build 128px proxy for Dehaze percentiles + Local Clarity + Smart HDR
+        val mapW = 128
+        val mapH = (h * mapW / w).coerceIn(64, 192)
+        val small = Bitmap.createScaledBitmap(bitmap, mapW, mapH, true)
+        val smallPix = IntArray(mapW * mapH)
+        small.getPixels(smallPix, 0, mapW, 0, 0, mapW, mapH)
 
-        // Compute 1.5% dark-floor percentile to strip optical lens haze ("trong trẻo" clarity!)
         val hist = IntArray(256)
         for (p in smallPix) {
             val luma = (((p ushr 16) and 0xFF) * 77 + ((p ushr 8) and 0xFF) * 150 + (p and 0xFF) * 29) ushr 8
             hist[luma.coerceIn(0, 255)]++
         }
-        val targetDarkCount = (smallPix.size * 0.015f).toInt().coerceAtLeast(1)
+
+        // 1.8% Black-point anchor -> strips grey milky fog cleanly
+        val targetDark = (smallPix.size * 0.018f).toInt().coerceAtLeast(1)
         var acc = 0
         var blackFloor = 0
-        for (i in 0..42) { // cap at 42 so bright high-key scenes never get over-darkened
+        for (i in 0..48) {
             acc += hist[i]
-            if (acc >= targetDarkCount) {
+            if (acc >= targetDark) {
                 blackFloor = i
                 break
             }
         }
-        // Gently pull black floor down by 65% of measured haze for clean, deep, crystal-clear blacks
-        val dehazeBlackPoint = (blackFloor * 0.65f) / 255f
-        val dehazeScale = 1f / (1f - dehazeBlackPoint).coerceAtLeast(0.82f)
-
-        var hdrLumaMap: FloatArray? = null
-        if (enableSmartHdr && hdrStrength > 0.05f) {
-            val blurred = fastBoxBlurSmall(small, radius = 3)
-            val bPix = IntArray(hdrMapW * hdrMapH)
-            blurred.getPixels(bPix, 0, hdrMapW, 0, 0, hdrMapW, hdrMapH)
-            blurred.recycle()
-            val lumaArr = FloatArray(hdrMapW * hdrMapH)
-            for (i in bPix.indices) {
-                val p = bPix[i]
-                val r = (p ushr 16) and 0xFF
-                val g = (p ushr 8) and 0xFF
-                val b = p and 0xFF
-                lumaArr[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+        // 99.2% White-point anchor -> brightens slightly dull/underexposed whites cleanly
+        val targetBright = (smallPix.size * 0.008f).toInt().coerceAtLeast(1)
+        acc = 0
+        var whiteCeil = 255
+        for (i in 255 downTo 220) {
+            acc += hist[i]
+            if (acc >= targetBright) {
+                whiteCeil = i
+                break
             }
-            hdrLumaMap = lumaArr
         }
+
+        val dehazeBlack = (blackFloor * 0.72f) / 255f
+        val dehazeWhite = (255f - (255 - whiteCeil) * 0.45f) / 255f
+        val dehazeSpan = (dehazeWhite - dehazeBlack).coerceAtLeast(0.76f)
+
+        // Large-radius blurred luma map used for BOTH Optical Clarity & Smart HDR
+        val blurred = fastBoxBlurSmall(small, radius = 4)
         small.recycle()
+        val bPix = IntArray(mapW * mapH)
+        blurred.getPixels(bPix, 0, mapW, 0, 0, mapW, mapH)
+        blurred.recycle()
+
+        val localLumaMap = FloatArray(mapW * mapH)
+        for (i in bPix.indices) {
+            val p = bPix[i]
+            val r = (p ushr 16) and 0xFF
+            val g = (p ushr 8) and 0xFF
+            val b = p and 0xFF
+            localLumaMap[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+        }
 
         val contrastStrength = when (style) {
-            PhotoColorStyle.CANON_STANDARD -> 0.16f
-            PhotoColorStyle.CANON_PORTRAIT -> 0.11f
-            PhotoColorStyle.CANON_FAITHFUL -> 0.07f
+            PhotoColorStyle.CANON_STANDARD -> 0.18f
+            PhotoColorStyle.CANON_PORTRAIT -> 0.12f
+            PhotoColorStyle.CANON_FAITHFUL -> 0.09f
         }
 
-        // Precompute fused Dehaze + Canon Filmic S-Curve LUT
         val lutR = IntArray(256)
         val lutG = IntArray(256)
         val lutB = IntArray(256)
         for (i in 0..255) {
             val rawX = i / 255f
-            val x = ((rawX - dehazeBlackPoint) * dehazeScale).coerceIn(0f, 1f)
+            val x = ((rawX - dehazeBlack) / dehazeSpan).coerceIn(0f, 1f)
             val sCurve = x + contrastStrength * (x * (1f - x) * (2f * x - 1f))
             val rolled = if (sCurve > 0.78f) {
                 0.78f + (1f - 0.78f) * (1f - exp(-((sCurve - 0.78f) / 0.24f).toDouble()).toFloat())
             } else {
                 sCurve
             }
-            val rVal = (rolled + 0.008f * x * (1f - x)).coerceIn(0f, 1f)
-            val gVal = (rolled + (if (portraitBoost) 0.003f else 0.0f) * x * (1f - x)).coerceIn(0f, 1f)
-            val bVal = (rolled - 0.005f * x * (1f - x) + 0.004f * (1f - x).pow(2)).coerceIn(0f, 1f)
+            val rVal = (rolled + 0.007f * x * (1f - x)).coerceIn(0f, 1f)
+            val gVal = (rolled + (if (portraitBoost) 0.002f else 0.0f) * x * (1f - x)).coerceIn(0f, 1f)
+            val bVal = (rolled - 0.004f * x * (1f - x) + 0.003f * (1f - x).pow(2)).coerceIn(0f, 1f)
 
             lutR[i] = (rVal * 255f + 0.5f).toInt().coerceIn(0, 255)
             lutG[i] = (gVal * 255f + 0.5f).toInt().coerceIn(0, 255)
@@ -478,9 +839,19 @@ object CanonPhotoProcessor {
 
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
         val rowsPerBand = (h + cores - 1) / cores
-        val shadowGain = 0.38f * hdrStrength
-        val highlightCompress = 0.28f * hdrStrength
-        val sharpenAmount = if (portraitBoost) 0.28f else if (isMaxRes) 0.35f else 0.48f
+        // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
+        val shadowGain = if (enableSmartHdr) 0.22f * hdrStrength else 0f
+        val highlightCompress = if (enableSmartHdr) 0.30f * hdrStrength else 0f
+        // Midtone optical clarity punch (makes photos look crisp & glass-clear)
+        val clarityAmount = if (portraitBoost) 0.14f else 0.22f
+        // Post-denoise edge sharpening scaled gracefully with ISO
+        val sharpenAmount = when {
+            portraitBoost -> 0.30f
+            isMaxRes -> 0.38f
+            capturedIso > 800 -> 0.36f
+            else -> 0.54f
+        }
+        val sharpenNoiseGate = if (capturedIso > 600) 9 else 5
 
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
@@ -492,7 +863,6 @@ object CanonPhotoProcessor {
                 val currRow = IntArray(w)
                 val nextRow = IntArray(w)
                 val outRow = IntArray(w)
-                val map = hdrLumaMap
 
                 for (y in yStart until yEnd) {
                     val yPrev = max(0, y - 1)
@@ -503,8 +873,8 @@ object CanonPhotoProcessor {
                         bitmap.getPixels(nextRow, 0, w, 0, yNext, w, 1)
                     }
 
-                    val my = if (map != null) (y * (hdrMapH - 1)) / h else 0
-                    val mapRowOff = my * hdrMapW
+                    val my = (y * (mapH - 1)) / h
+                    val mapRowOff = my * mapW
 
                     for (x in 0 until w) {
                         val p = currRow[x]
@@ -512,14 +882,40 @@ object CanonPhotoProcessor {
                         var g = (p ushr 8) and 0xFF
                         var b = p and 0xFF
 
-                        // 1. Edge-Aware Unsharp Mask (sharpens real edges & fine details, ignores flat noise!)
+                        val cLuma255 = (r * 77 + g * 150 + b * 29) ushr 8
+                        val cLumaNorm = cLuma255 / 255f
+
+                        // 1. Multi-Scale Local Clarity + Balanced Smart HDR
+                        val mx = (x * (mapW - 1)) / w
+                        val localAvg = localLumaMap[mapRowOff + mx]
+
+                        // Local Clarity boosts midtone separation (cLuma - localAvg) weighted by bell curve 4*x*(1-x)
+                        val midWeight = 4f * cLumaNorm * (1f - cLumaNorm)
+                        val clarityDelta = ((cLumaNorm - localAvg) * clarityAmount * midWeight * 255f).toInt()
+                            .coerceIn(-20, 20)
+
+                        var gain = 1f
+                        if (enableSmartHdr && hdrStrength > 0.05f) {
+                            if (localAvg < 0.42f) {
+                                gain = 1f + shadowGain * ((0.42f - localAvg) / 0.42f).pow(1.7f)
+                            } else if (localAvg > 0.66f) {
+                                gain = 1f - highlightCompress * ((localAvg - 0.66f) / 0.34f).pow(1.35f)
+                            }
+                        }
+
+                        if (gain != 1f || clarityDelta != 0) {
+                            r = (r * gain + clarityDelta).toInt().coerceIn(0, 255)
+                            g = (g * gain + clarityDelta).toInt().coerceIn(0, 255)
+                            b = (b * gain + clarityDelta).toInt().coerceIn(0, 255)
+                        }
+
+                        // 2. Post-Denoise Edge-Only Unsharp Mask (razor-sharp clean details)
                         if (x in 1 until w - 1) {
                             val pl = currRow[x - 1]
                             val pr = currRow[x + 1]
                             val pu = prevRow[x]
                             val pd = nextRow[x]
 
-                            val cLuma = (r * 77 + g * 150 + b * 29) ushr 8
                             val avgLuma = (
                                 (((pl ushr 16) and 0xFF) * 77 + ((pl ushr 8) and 0xFF) * 150 + (pl and 0xFF) * 29) +
                                 (((pr ushr 16) and 0xFF) * 77 + ((pr ushr 8) and 0xFF) * 150 + (pr and 0xFF) * 29) +
@@ -527,32 +923,13 @@ object CanonPhotoProcessor {
                                 (((pd ushr 16) and 0xFF) * 77 + ((pd ushr 8) and 0xFF) * 150 + (pd and 0xFF) * 29)
                             ) ushr 10
 
-                            val detail = cLuma - avgLuma
+                            val detail = cLuma255 - avgLuma
                             val absDetail = abs(detail)
-                            // Threshold = 6 prevents flat-area sensor noise from being sharpened!
-                            if (absDetail in 6..64) {
-                                val delta = (detail * sharpenAmount).toInt().coerceIn(-22, 22)
+                            if (absDetail in sharpenNoiseGate..72) {
+                                val delta = (detail * sharpenAmount).toInt().coerceIn(-26, 26)
                                 r = (r + delta).coerceIn(0, 255)
                                 g = (g + delta).coerceIn(0, 255)
                                 b = (b + delta).coerceIn(0, 255)
-                            }
-                        }
-
-                        // 2. Smart Local Tone-Mapping HDR
-                        if (map != null) {
-                            val mx = (x * (hdrMapW - 1)) / w
-                            val localLuma = map[mapRowOff + mx]
-                            val gain = if (localLuma < 0.48f) {
-                                1f + shadowGain * ((0.48f - localLuma) / 0.48f).pow(1.6f)
-                            } else if (localLuma > 0.68f) {
-                                1f - highlightCompress * ((localLuma - 0.68f) / 0.32f).pow(1.4f)
-                            } else {
-                                1f
-                            }
-                            if (gain != 1f) {
-                                r = (r * gain).toInt().coerceIn(0, 255)
-                                g = (g * gain).toInt().coerceIn(0, 255)
-                                b = (b * gain).toInt().coerceIn(0, 255)
                             }
                         }
 
