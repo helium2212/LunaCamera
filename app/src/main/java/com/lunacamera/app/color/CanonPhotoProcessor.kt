@@ -1460,14 +1460,15 @@ object CanonPhotoProcessor {
         val rowsPerBand = (h + cores - 1) / cores
         // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
         // Software Light-Gathering Boost: lifts shadows & lower-midtones cleanly in dim light while keeping highlights unclipped
+        // v27.0 Controlled Low-Light Lift + Streetlight Protection (reduces shadow noise & highlight flare!)
         val isoLightBoost = when {
-            isNightMode -> 0.44f
-            capturedIso >= 500 -> 0.24f
-            capturedIso >= 250 -> 0.10f
+            isNightMode -> 0.24f
+            capturedIso >= 500 -> 0.12f
+            capturedIso >= 250 -> 0.04f
             else -> 0.0f
         }
-        val shadowGain = ((if (enableSmartHdr) 0.24f * hdrStrength else 0f) + isoLightBoost + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.85f)
-        val highlightCompress = ((if (enableSmartHdr) 0.30f * hdrStrength else 0f) + (if (isNightMode) 0.16f else 0f)).coerceAtMost(0.48f)
+        val shadowGain = ((if (enableSmartHdr) 0.20f * hdrStrength else 0f) + isoLightBoost + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.60f)
+        val highlightCompress = ((if (enableSmartHdr) 0.34f * hdrStrength else 0f) + (if (isNightMode) 0.20f else 0f)).coerceAtMost(0.54f)
         // Midtone optical clarity punch (makes photos look crisp & glass-clear)
         val clarityAmount = ((if (portraitBoost) 0.14f else 0.22f) * sensorClarityScale).coerceIn(0.08f, 0.30f)
         // Post-denoise edge sharpening scaled gracefully with ISO

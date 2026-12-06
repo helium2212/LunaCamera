@@ -126,6 +126,7 @@ class LunaGlVideoRenderer {
     private var softwareEisEnabled: Boolean = false
     private var gyroStabilizer: GyroStabilizer? = null
     private var currentFramePose: StabilizedPose = StabilizedPose(0f, 0f, 0f, 0f, 0f)
+    private var smoothedParams: ShaderColorParams? = null
 
     // Monotonic presentation timestamp tracking for rock-solid MP4 muxing & TimeShift
     private var recordingStartPtsNs: Long = 0L
@@ -620,6 +621,30 @@ class LunaGlVideoRenderer {
         }
     }
 
+    private fun getSmoothedShaderParams(): ShaderColorParams {
+        val target = shaderParamsRef.get()
+        val prev = smoothedParams
+        if (prev == null || prev.modeId != target.modeId || prev.cinemaScope235 != target.cinemaScope235) {
+            smoothedParams = target
+            return target
+        }
+        // Smooth EMA transition (~0.35s): prevents sudden bright/dark or WB flashes when moving between lighting!
+        val a = 0.08f
+        val inv = 1f - a
+        val blended = target.copy(
+            warmth = prev.warmth * inv + target.warmth * a,
+            tintMagenta = prev.tintMagenta * inv + target.tintMagenta * a,
+            contrast = prev.contrast * inv + target.contrast * a,
+            saturation = prev.saturation * inv + target.saturation * a,
+            shadowLift = prev.shadowLift * inv + target.shadowLift * a,
+            highlightRollOff = prev.highlightRollOff * inv + target.highlightRollOff * a,
+            videoDenoiseStrength = prev.videoDenoiseStrength * inv + target.videoDenoiseStrength * a,
+            temporal3dnrStrength = prev.temporal3dnrStrength * inv + target.temporal3dnrStrength * a
+        )
+        smoothedParams = blended
+        return blended
+    }
+
     private fun renderFrame() {
         val st = cameraSurfaceTexture ?: return
         if (eglDisplay == EGL14.EGL_NO_DISPLAY || previewEglSurface == EGL14.EGL_NO_SURFACE) return
@@ -634,7 +659,7 @@ class LunaGlVideoRenderer {
             StabilizedPose(0f, 0f, 0f, 0f, 0f)
         }
 
-        val params = shaderParamsRef.get()
+        val params = getSmoothedShaderParams()
         val useTemporal3dnr = temporal3dnrReady && params.temporal3dnrStrength > 0.01f
         var active2DTexId = 0
         if (useTemporal3dnr) {
@@ -643,23 +668,16 @@ class LunaGlVideoRenderer {
             hasValidHistory = false
         }
 
-        // 1. Render on-screen Portrait Preview
-        buildPreviewMvpMatrix(previewMvp)
-        if (active2DTexId != 0) {
-            drawQuad2D(active2DTexId, previewWidth, previewHeight, previewMvp, isRecorderTarget = false)
-        } else {
-            drawQuad(previewWidth, previewHeight, previewMvp, isRecorderTarget = false)
-        }
-        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-
-        // 2. Render to MediaRecorder Hardware Encoder Surface with STRICT CLOCK_MONOTONIC PTS!
+        // 1. v26.0 Recorder-First Priority: render & push to MediaRecorder hardware encoder FIRST
+        //    with zero VSync blocking so 1080p60 / 4K60 NEVER drops frames due to display VSync!
         if (isRecordingActive && recorderEglSurface != EGL14.EGL_NO_SURFACE) {
             val speed = timeShiftSpeedMultiplier
             val shouldEncodeThisFrame = (speed <= 1) || (incomingFrameCounter % speed.toLong() == 0L)
             incomingFrameCounter++
 
             if (shouldEncodeThisFrame) {
-                val nowMonotonicNs = System.nanoTime()
+                val sensorTsNs = st.timestamp
+                val nowMonotonicNs = if (sensorTsNs > 0L) sensorTsNs else System.nanoTime()
                 val ptsNs = if (speed > 1) {
                     val frameStepNs = 1_000_000_000L / recordingTargetFps.toLong()
                     recordingStartPtsNs + writtenFrameCounter * frameStepNs
@@ -674,6 +692,7 @@ class LunaGlVideoRenderer {
                 writtenFrameCounter++
 
                 if (EGL14.eglMakeCurrent(eglDisplay, recorderEglSurface, recorderEglSurface, eglContext)) {
+                    EGL14.eglSwapInterval(eglDisplay, 0)
                     buildRecorderMvpMatrix(recorderMvp)
                     if (active2DTexId != 0) {
                         drawQuad2D(active2DTexId, recorderWidth, recorderHeight, recorderMvp, isRecorderTarget = true)
@@ -686,6 +705,15 @@ class LunaGlVideoRenderer {
                 EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
             }
         }
+
+        // 2. Render on-screen Portrait Preview
+        buildPreviewMvpMatrix(previewMvp)
+        if (active2DTexId != 0) {
+            drawQuad2D(active2DTexId, previewWidth, previewHeight, previewMvp, isRecorderTarget = false)
+        } else {
+            drawQuad(previewWidth, previewHeight, previewMvp, isRecorderTarget = false)
+        }
+        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
     }
 
     private fun runTemporal3dnrPass(strength: Float): Int {
@@ -725,7 +753,7 @@ class LunaGlVideoRenderer {
 
     private fun drawQuad2D(tex2DId: Int, viewportW: Int, viewportH: Int, mvpMatrix: FloatArray, isRecorderTarget: Boolean) {
         if (display2DProgramId == 0) return
-        val params = shaderParamsRef.get()
+        val params = getSmoothedShaderParams()
         GLES30.glViewport(0, 0, viewportW, viewportH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -781,7 +809,7 @@ class LunaGlVideoRenderer {
     }
 
     private fun drawQuad(viewportW: Int, viewportH: Int, mvpMatrix: FloatArray, isRecorderTarget: Boolean) {
-        val params = shaderParamsRef.get()
+        val params = getSmoothedShaderParams()
         GLES30.glViewport(0, 0, viewportW, viewportH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)

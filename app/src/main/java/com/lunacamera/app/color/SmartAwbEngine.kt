@@ -142,8 +142,8 @@ object SmartAwbEngine {
         val normR = (estR / estG.coerceAtLeast(0.5)).toFloat()
         val normB = (estB / estG.coerceAtLeast(0.5)).toFloat()
 
-        val rawR = (1.0f + (normR - 1.0f) * effStrength).coerceIn(0.95f, 1.06f)
-        val rawB = (1.0f + (normB - 1.0f) * effStrength).coerceIn(0.95f, 1.06f)
+        val rawR = (1.0f + (normR - 1.0f) * effStrength).coerceIn(0.96f, 1.04f)
+        val rawB = (1.0f + (normB - 1.0f) * effStrength).coerceIn(0.96f, 1.04f)
         val greenCast = (estG - (estR + estB) * 0.5).toFloat()
         val rawG = (1.0f + (greenCast * 0.16f * totalConf.toFloat())).coerceIn(0.98f, 1.015f)
 
@@ -160,9 +160,9 @@ object SmartAwbEngine {
 
             if (lastShotTimeMs > 0L && dt in 0L..25_000L) {
                 // Consecutive shots within 25s: blend 60% previous anchor + 40% new -> consistent gallery!
-                outR = prevR * 0.60f + r * 0.40f
-                outG = prevG * 0.60f + g * 0.40f
-                outB = prevB * 0.60f + b * 0.40f
+                outR = prevR * 0.70f + r * 0.30f
+                outG = prevG * 0.70f + g * 0.30f
+                outB = prevB * 0.70f + b * 0.30f
             } else {
                 outR = r
                 outG = g

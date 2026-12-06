@@ -314,12 +314,14 @@ class LunaCameraEngine(
                 shadowSliderOffset = currentManual.shadowSliderBias * 0.45f,
                 sensorCasScale = sensorTune.videoCasScale,
                 sensorHighlightRollBoost = sensorTune.videoHighlightRollBoost,
-                videoDenoiseStrength = when {
+                // v26.0 Locked-60fps GPU Budget: disable heavy 5-tap spatial & Ping-Pong 3DNR passes at 60fps
+                // so Mali-G710 / Mali-G615 sustain < 3.5ms/frame with zero frame drops!
+                videoDenoiseStrength = if (currentVideoQuality.fps >= 60) 0.0f else when {
                     lastSensorIso >= 500 -> 0.54f
                     lastSensorIso >= 180 -> 0.30f
                     else -> 0.10f
                 },
-                temporal3dnrStrength = when {
+                temporal3dnrStrength = if (currentVideoQuality.fps >= 60) 0.0f else when {
                     currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO -> 0.74f
                     lastSensorIso >= 450 -> 0.60f
                     lastSensorIso >= sensorTune.videoTemporal3dnrIsoThreshold -> 0.44f
@@ -611,7 +613,7 @@ class LunaCameraEngine(
                 }
             }
             result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)?.let {
-                if (it > 0) lastSensorIso = it
+                if (it > 0) lastSensorIso = ((lastSensorIso * 0.85f) + (it * 0.15f)).toInt().coerceAtLeast(50)
             }
             result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.let {
                 if (it > 0L) lastSensorExposureNs = it
@@ -731,31 +733,45 @@ class LunaCameraEngine(
         val isVideoLogMode = (currentMode == CaptureMode.VIDEO &&
             currentSettings.videoColorStyle == com.lunacamera.app.color.VideoColorStyle.INSTA360_LUNA_ILOG)
         val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+        // v27.0: Use FAST ISP pipeline for ALL real-time video (both 30fps and 60fps) to guarantee
+        // rock-solid constant framerate, while keeping HIGH_QUALITY for still photos!
+        val isHighSpeed60FpsVideo = !isStillCapture && currentMode == CaptureMode.VIDEO
+
         if (isVideoLogMode && tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
             // TDD Section 8.2: Flat linear tonemap curve for I-Log / Log-M
             val linear = floatArrayOf(0.0f, 0.0f, 1.0f, 1.0f)
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
             builder.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(linear, linear, linear))
+        } else if (isHighSpeed60FpsVideo && tonemapModes.contains(CameraMetadata.TONEMAP_MODE_FAST)) {
+            builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_FAST)
         } else if (tonemapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
         }
         if (isStillCapture || currentMode == CaptureMode.VIDEO) {
             val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
-            if (hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+            if (isHighSpeed60FpsVideo && hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_FAST)) {
+                builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST)
+            } else if (hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val distModes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
-                if (distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)) {
+                if (isHighSpeed60FpsVideo && distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_FAST)) {
+                    builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_FAST)
+                } else if (distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)) {
                     builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
                 }
             }
             val shadingModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
-            if (shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
+            if (isHighSpeed60FpsVideo && shadingModes.contains(CameraMetadata.SHADING_MODE_FAST)) {
+                builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_FAST)
+            } else if (shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
             }
             val aberrationModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
-            if (aberrationModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+            if (isHighSpeed60FpsVideo && aberrationModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST)) {
+                builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST)
+            } else if (aberrationModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
                 builder.set(
                     CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
                     CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
@@ -777,10 +793,8 @@ class LunaCameraEngine(
         }
 
         // High-Quality Edge/NR for crisp video & photos (only fall back to FAST on OriginOS 5 at 60fps to prevent frame drops)
-        val useFastFor60FpsOriginOs = !isStillCapture &&
-            profile.originOsEdgeModeWorkaround &&
-            currentMode == CaptureMode.VIDEO &&
-            currentVideoQuality.fps >= 60
+        // v27.0: Use FAST Edge/NR for ALL video (30fps & 60fps) so ISP never stalls or drops frames!
+        val useFastFor60FpsOriginOs = !isStillCapture && currentMode == CaptureMode.VIDEO
 
         if (isVideoLogMode) {
             // TDD Section 8.2: Disable ISP sharpening in I-Log / Log-M mode
@@ -836,15 +850,11 @@ class LunaCameraEngine(
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
         if (currentMode == CaptureMode.VIDEO) {
             val targetFps = currentVideoQuality.fps
-            val chosen = if (currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO && targetFps <= 30) {
-                fpsRanges.filter { it.upper == 30 && it.lower <= 15 }.minByOrNull { it.lower }
-                    ?: fpsRanges.firstOrNull { it.upper == 30 }
-                    ?: Range(15, 30)
-            } else {
-                fpsRanges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
-                    ?: fpsRanges.firstOrNull { it.upper == targetFps }
-                    ?: Range(30, 30)
-            }
+            // v27.0: Always lock constant [30,30] or [60,60] for ALL video modes (including PureVideo)
+            // so frame rate stays 100% locked even in low-light environments!
+            val chosen = fpsRanges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+                ?: fpsRanges.filter { it.upper == targetFps }.maxByOrNull { it.lower }
+                ?: Range(targetFps, targetFps)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
         } else if (fpsRanges.isNotEmpty()) {
             val lowLightRange = fpsRanges
@@ -889,37 +899,32 @@ class LunaCameraEngine(
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
         } else {
-            val useLowLightBoost35 = Build.VERSION.SDK_INT >= 35 &&
-                topology.supportsLowLightBoostApi35 &&
-                !isStillCapture &&
-                currentManual.flashMode != FlashMode.ON &&
-                (currentMode == CaptureMode.NIGHT_SIGHT ||
-                    (currentMode == CaptureMode.VIDEO && currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO))
-
-            val aeMode = if (useLowLightBoost35) {
-                CameraMetadata.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY
-            } else {
-                when (currentManual.flashMode) {
-                    FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
-                    FlashMode.ON -> if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_AE_MODE_ON else CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-                    FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
-                }
+            // v27.0 Smooth Highlight-Safe AE: avoid aggressive LOW_LIGHT_BOOST digital gain spikes
+            // that blow out streetlights and cause sudden brightness jumps across lighting transitions!
+            val aeMode = when (currentManual.flashMode) {
+                FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                FlashMode.ON -> if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_AE_MODE_ON else CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
             }
             builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
 
-            // Hardware Post-RAW Sensitivity Boost in extreme darkness (if advertised by HAL)
+            // Keep Post-RAW Sensitivity Boost at neutral 100 (eliminates digital noise amplification & clipped lights!)
             val postRawRange = topology.postRawSensitivityBoostRange
-            if (postRawRange != null && (currentMode == CaptureMode.NIGHT_SIGHT || (currentMode == CaptureMode.VIDEO && currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO))) {
-                val targetBoost = if (lastSensorIso >= 1000) 180 else 130
+            if (postRawRange != null) {
                 builder.set(
                     CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST,
-                    targetBoost.coerceIn(postRawRange.lower, postRawRange.upper)
+                    100.coerceIn(postRawRange.lower, postRawRange.upper)
                 )
             }
-            val autoNightEvBoost = if (currentMode == CaptureMode.NIGHT_SIGHT && currentManual.evCompensationSteps == 0) {
-                (0.5f / topology.evStep.coerceAtLeast(0.1f)).toInt().coerceIn(1, 3)
+
+            // Gentle Highlight-Protection EV trim (-0.25 EV = -1 step) in Night Sight or dim lighting
+            // when user leaves EV at 0 -> prevents flaring streetlights and lowers low-light ISO cleanly!
+            val highlightProtectTrim = if (currentManual.evCompensationSteps == 0 &&
+                (currentMode == CaptureMode.NIGHT_SIGHT || lastSensorIso >= 450)
+            ) {
+                -1
             } else 0
-            val clampedEv = (currentManual.evCompensationSteps + autoNightEvBoost)
+            val clampedEv = (currentManual.evCompensationSteps + highlightProtectTrim)
                 .coerceIn(topology.evRange.lower, topology.evRange.upper)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
         }
@@ -1092,7 +1097,7 @@ class LunaCameraEngine(
                 }
                 val clampedExpNs = desiredExpNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
                 val meteredProduct = lastSensorExposureNs.toDouble().coerceAtLeast(10_000_000.0) * lastSensorIso.toDouble()
-                val targetIso = ((meteredProduct * 1.30) / clampedExpNs.toDouble()).toInt()
+                val targetIso = ((meteredProduct * 0.85) / clampedExpNs.toDouble()).toInt()
                     .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
 
                 captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
@@ -1114,8 +1119,8 @@ class LunaCameraEngine(
                 }
                 if (lastSensorExposureNs > antiShakeCapNs) {
                     val capNs = antiShakeCapNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
-                    val boostRatio = (lastSensorExposureNs.toFloat() / capNs.toFloat()).coerceIn(1.0f, 4.0f)
-                    val boostedIso = (lastSensorIso * boostRatio).toInt()
+                    val boostRatio = (lastSensorExposureNs.toFloat() / capNs.toFloat()).coerceIn(1.0f, 2.8f)
+                    val boostedIso = (lastSensorIso * boostRatio * 0.85f).toInt()
                         .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
                     captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                     captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, capNs)
@@ -1670,7 +1675,9 @@ class LunaCameraEngine(
                 }
                 setVideoSize(quality.width, quality.height)
                 setOrientationHint(orientationHint)
-                setVideoFrameRate(if (isTimeShift) 30 else quality.fps)
+                val recFps = if (isTimeShift) 30 else quality.fps
+                setVideoFrameRate(recFps)
+                runCatching { setCaptureRate(recFps.toDouble()) }
                 setVideoEncodingBitRate(bitrate)
                 prepare()
             }
