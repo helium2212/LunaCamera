@@ -61,19 +61,29 @@ object ExposureFusionHdrEngine {
     suspend fun fuseHighlightsPyramidInPlace(
         base: Bitmap,
         underexposedBytes: ByteArray
-    ) = coroutineScope {
-        val w = base.width
-        val h = base.height
+    ) {
         val opts = BitmapFactory.Options().apply {
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = false
         }
         val dark = runCatching {
             BitmapFactory.decodeByteArray(underexposedBytes, 0, underexposedBytes.size, opts)
-        }.getOrNull() ?: return@coroutineScope
+        }.getOrNull() ?: return
+        try {
+            fuseHighlightsPyramidBitmapInPlace(base, dark)
+        } finally {
+            dark.recycle()
+        }
+    }
+
+    suspend fun fuseHighlightsPyramidBitmapInPlace(
+        base: Bitmap,
+        dark: Bitmap
+    ) = coroutineScope {
+        val w = base.width
+        val h = base.height
 
         if (dark.width != w || dark.height != h) {
-            dark.recycle()
             return@coroutineScope
         }
 
@@ -150,14 +160,14 @@ object ExposureFusionHdrEngine {
                         val bb = bp and 0xFF
                         val maxCh = max(br, max(bg, bb))
 
+                        if (maxCh <= 192) continue
                         val mx = (x * (maskW - 1)) / w
                         val coarseW = smoothMask[mRow + mx]
-                        if (coarseW <= 0.01f && maxCh <= 198) continue
 
                         val fineT = ((maxCh - 192f) / 63f).coerceIn(0f, 1f)
                         val fineW = fineT * fineT * (3f - 2f * fineT)
-                        // Multi-scale weight combines smooth regional mask + pixel-level clip protection
-                        val wDark = ((coarseW * 0.55f + fineW * 0.45f) * 0.68f).coerceIn(0f, 0.70f)
+                        // Strictly gate by fineW so dark edges next to bright highlights NEVER receive dark halos!
+                        val wDark = ((coarseW * 0.45f + fineW * 0.55f) * fineW * 0.68f).coerceIn(0f, 0.70f)
                         if (wDark <= 0.01f) continue
 
                         val dp = darkBand[dOff + x]
@@ -179,7 +189,6 @@ object ExposureFusionHdrEngine {
             }
         }
         jobs.awaitAll()
-        dark.recycle()
     }
 
     private fun extractLumaProxy(bmp: Bitmap, pw: Int, ph: Int): IntArray {

@@ -65,7 +65,8 @@ class SmartAutofocusController {
      */
     fun computeFaceMeteringIfNeeded(
         faces: Array<Face>?,
-        activeArray: Rect?
+        activeArray: Rect?,
+        paddingRatio: Float = 0.15f
     ): MeteringRectangle? {
         if (isUserTapLocked || faces.isNullOrEmpty() || activeArray == null) return null
         val now = System.currentTimeMillis()
@@ -96,8 +97,8 @@ class SmartAutofocusController {
         lastFaceCenterX = cx
         lastFaceCenterY = cy
 
-        val padX = (bounds.width() * 0.15f).toInt()
-        val padY = (bounds.height() * 0.15f).toInt()
+        val padX = (bounds.width() * paddingRatio).toInt()
+        val padY = (bounds.height() * paddingRatio).toInt()
         val rect = Rect(
             (bounds.left - padX).coerceAtLeast(activeArray.left),
             (bounds.top - padY).coerceAtLeast(activeArray.top),

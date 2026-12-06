@@ -60,6 +60,10 @@ object CanonPhotoProcessor {
         val sensorSharpenScale: Float = 1.0f,
         val sensorClarityScale: Float = 1.0f,
         val sensorDehazeScale: Float = 1.0f,
+        val sensorGreenTrim: Float = 1.0f,
+        val sensorHighlightKnee: Float = 0.78f,
+        val sensorShadowChromaThreshold: Int = 58,
+        val sensorSharpenGateOffset: Int = 0,
         val target16MpSuperRes: Boolean = true,
         val isNightSight: Boolean = false,
         val isIqooMediaTek: Boolean = false,
@@ -84,6 +88,148 @@ object CanonPhotoProcessor {
      * v16.0 Zero-Intermediate-Copy entry point: returns the finished Bitmap so MediaSaver can
      * stream-compress directly into MediaStore (UFS 3.1) without allocating a second JPEG buffer!
      */
+    /**
+     * v20.0 Uncompressed YUV_420_888 Direct Sensor/ISP Pipeline:
+     * Bypasses lossy ISP JPEG compression completely -> zero 8x8 DCT ringing, zero double-compression!
+     */
+    suspend fun processYuvBurstToBitmap(
+        frames: List<YuvSensorFrame>,
+        options: ProcessOptions
+    ): Bitmap? {
+        if (frames.isEmpty()) return null
+        return try {
+            val baseCandidates = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
+                frames.dropLast(1)
+            } else {
+                frames
+            }
+            val highlightYuv = if (options.hasUnderexposedHighlightFrame && frames.size >= 2) {
+                frames.last()
+            } else {
+                null
+            }
+
+            // Stage 0A: Instant ~2ms Lucky Imaging directly on uncompressed Y plane!
+            val sharpestIdx = YuvSensorConverter.selectSharpestYuvIndex(baseCandidates)
+            val refYuv = baseCandidates[sharpestIdx]
+            var bitmap = ensureMutable(YuvSensorConverter.toBitmapParallel(refYuv))
+
+            // Stage 0B: Uncompressed Highlight Exposure Fusion (-1.5/-1.75 EV YUV frame)
+            if (highlightYuv != null && options.enableSmartHdr) {
+                val darkBmp = YuvSensorConverter.toBitmapParallel(highlightYuv)
+                try {
+                    ExposureFusionHdrEngine.fuseHighlightsPyramidBitmapInPlace(bitmap, darkBmp)
+                } finally {
+                    darkBmp.recycle()
+                }
+            }
+
+            // Rotate & mirror cleanly based on sensor orientation
+            val rot = ((refYuv.sensorOrientationDeg % 360) + 360) % 360
+            val matrix = Matrix()
+            if (rot != 0) matrix.postRotate(rot.toFloat())
+            if (options.mirrorHorizontal) matrix.postScale(-1f, 1f)
+            if (!matrix.isIdentity) {
+                val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                if (rotated !== bitmap) bitmap.recycle()
+                bitmap = ensureMutable(rotated)
+            }
+
+            // Stage 1: v17 5x5 Guided Edge-Preserving Luminance + 2-Scale Chroma Denoiser
+            val isLowLight = options.isNightSight || options.capturedIso >= 600
+            MultiScaleGuidedDenoiser.denoiseInPlace(
+                bitmap = bitmap,
+                capturedIso = options.capturedIso,
+                lumaScale = options.sensorLumaDenoiseScale,
+                chromaScale = options.sensorChromaDenoiseScale,
+                isNightMode = isLowLight
+            )
+
+            // Stage 2: Catmull-Rom 16MP Pixel Binning & Super-Resolution
+            if (options.target16MpSuperRes) {
+                val pixels = bitmap.width.toLong() * bitmap.height.toLong()
+                if (pixels > 16_800_000L || pixels in 10_500_000L..15_400_000L) {
+                    val scale = sqrt(16_000_000.0 / pixels.toDouble())
+                    val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1200)
+                    val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1200)
+                    val resampled = LanczosSuperRes.resampleParallel(bitmap, targetW, targetH)
+                    if (resampled !== bitmap) {
+                        bitmap.recycle()
+                        bitmap = resampled
+                    }
+                }
+            }
+
+            // Stage 3: Hybrid Gray-Edge + White-Patch Smart AWB + Canon Color Matrix
+            val awbGains = if (options.isAutoWb) {
+                SmartAwbEngine.estimateRefinementGains(
+                    bitmap = bitmap,
+                    isPortraitMode = options.applyPortraitEnhancement,
+                    isIqooMediaTek = options.isIqooMediaTek
+                )
+            } else {
+                AwbGains(1.0f, 1.0f, 1.0f)
+            }
+            applyNativeCanonMatrixInPlace(
+                bitmap = bitmap,
+                style = options.style,
+                warmthBias = options.deviceWarmthBias,
+                wbOffset = options.manualWbWarmthOffset,
+                awbGains = awbGains,
+                greenTrim = options.sensorGreenTrim,
+                portraitBoost = options.applyPortraitEnhancement
+            )
+
+            // Stage 4: Zero-Halo Edge-Gated Clarity + HDR + Canon Filmic LUT + CAS Sharpening
+            val effectiveHdrStrength = if (options.enableSmartHdr) {
+                ExposureFusionHdrEngine.analyzeSceneDynamicRange(bitmap, options.hdrStrength).adaptiveHdrStrength
+            } else 0.0f
+            applyParallelCrystalClarityHdrAndSharpen(
+                bitmap = bitmap,
+                style = options.style,
+                capturedIso = options.capturedIso,
+                portraitBoost = options.applyPortraitEnhancement,
+                enableSmartHdr = options.enableSmartHdr,
+                hdrStrength = effectiveHdrStrength,
+                shadowSliderBias = options.shadowSliderBias,
+                sensorSharpenScale = options.sensorSharpenScale,
+                sensorClarityScale = options.sensorClarityScale,
+                sensorDehazeScale = options.sensorDehazeScale,
+                highlightKnee = options.sensorHighlightKnee,
+                shadowChromaThreshold = options.sensorShadowChromaThreshold,
+                sharpenGateOffset = options.sensorSharpenGateOffset,
+                suppressIndoorShadowChroma = options.isIqooMediaTek && options.capturedIso >= 350,
+                isNightMode = isLowLight
+            )
+
+            // Stage 4.5: Google ML Kit Offline AI Face Real-Tone & Eye Micro-Sharpening
+            GoogleAiFaceEnhancer.enhanceFacesInPlace(bitmap)
+
+            // Stage 5: Offline AI Subject Segmentation Portrait / Optical Bokeh
+            if (options.applyBokehBlur || options.applyPortraitEnhancement) {
+                val strength = if (options.applyBokehBlur) {
+                    options.bokehStrength.coerceIn(0.28f, 1.0f)
+                } else {
+                    (options.bokehStrength * 0.62f).coerceIn(0.24f, 0.70f)
+                }
+                applyAiOrOpticalBokehParallel(
+                    bitmap = bitmap,
+                    focusX = options.focusPointNormalizedX,
+                    focusY = options.focusPointNormalizedY,
+                    strength = strength,
+                    isPortraitStudio = options.applyPortraitEnhancement
+                )
+            }
+
+            bitmap
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun processBurstToBitmap(frames: List<ByteArray>, options: ProcessOptions): Bitmap? {
         if (frames.isEmpty()) return null
         return try {
@@ -175,6 +321,7 @@ object CanonPhotoProcessor {
                 warmthBias = options.deviceWarmthBias,
                 wbOffset = options.manualWbWarmthOffset,
                 awbGains = awbGains,
+                greenTrim = options.sensorGreenTrim,
                 portraitBoost = options.applyPortraitEnhancement
             )
 
@@ -193,6 +340,10 @@ object CanonPhotoProcessor {
                 sensorSharpenScale = options.sensorSharpenScale,
                 sensorClarityScale = options.sensorClarityScale,
                 sensorDehazeScale = options.sensorDehazeScale,
+                highlightKnee = options.sensorHighlightKnee,
+                shadowChromaThreshold = options.sensorShadowChromaThreshold,
+                sharpenGateOffset = options.sensorSharpenGateOffset,
+                suppressIndoorShadowChroma = options.isIqooMediaTek && options.capturedIso >= 350,
                 isNightMode = true
             )
 
@@ -293,6 +444,7 @@ object CanonPhotoProcessor {
             warmthBias = options.deviceWarmthBias,
             wbOffset = options.manualWbWarmthOffset,
             awbGains = awbGains,
+            greenTrim = options.sensorGreenTrim,
             portraitBoost = options.applyPortraitEnhancement
         )
 
@@ -312,6 +464,10 @@ object CanonPhotoProcessor {
             sensorSharpenScale = options.sensorSharpenScale,
             sensorClarityScale = options.sensorClarityScale,
             sensorDehazeScale = options.sensorDehazeScale,
+            highlightKnee = options.sensorHighlightKnee,
+            shadowChromaThreshold = options.sensorShadowChromaThreshold,
+            sharpenGateOffset = options.sensorSharpenGateOffset,
+            suppressIndoorShadowChroma = options.isIqooMediaTek && options.capturedIso >= 350,
             isNightMode = isLowLight
         )
 
@@ -1050,11 +1206,12 @@ object CanonPhotoProcessor {
         warmthBias: Float,
         wbOffset: Float,
         awbGains: AwbGains,
+        greenTrim: Float = 1.0f,
         portraitBoost: Boolean
     ) {
         val effectiveWarmth = (warmthBias + wbOffset).coerceIn(0.88f, 1.24f)
         val rGain = (1.030f * effectiveWarmth * awbGains.rGain).coerceIn(0.90f, 1.18f)
-        val gGain = ((if (portraitBoost) 0.992f else 0.996f) * awbGains.gGain).coerceIn(0.94f, 1.04f)
+        val gGain = ((if (portraitBoost) 0.992f else 0.996f) * awbGains.gGain * greenTrim).coerceIn(0.93f, 1.04f)
         val bGain = ((0.975f / effectiveWarmth) * awbGains.bGain).coerceIn(0.84f, 1.14f)
 
         // Reduced additive offsets vs v4 so shadows stay pure black (crystal clear, never milky!)
@@ -1112,6 +1269,10 @@ object CanonPhotoProcessor {
         sensorSharpenScale: Float,
         sensorClarityScale: Float,
         sensorDehazeScale: Float,
+        highlightKnee: Float = 0.78f,
+        shadowChromaThreshold: Int = 58,
+        sharpenGateOffset: Int = 0,
+        suppressIndoorShadowChroma: Boolean = false,
         isNightMode: Boolean
     ) = coroutineScope {
         val w = bitmap.width
@@ -1186,8 +1347,10 @@ object CanonPhotoProcessor {
             val rawX = i / 255f
             val x = ((rawX - dehazeBlack) / dehazeSpan).coerceIn(0f, 1f)
             val sCurve = x + contrastStrength * (x * (1f - x) * (2f * x - 1f))
-            val rolled = if (sCurve > 0.78f) {
-                0.78f + (1f - 0.78f) * (1f - exp(-((sCurve - 0.78f) / 0.24f).toDouble()).toFloat())
+            val knee = highlightKnee.coerceIn(0.68f, 0.82f)
+            val kneeSpan = (1f - knee + 0.02f)
+            val rolled = if (sCurve > knee) {
+                knee + (1f - knee) * (1f - exp(-((sCurve - knee) / kneeSpan).toDouble()).toFloat())
             } else {
                 sCurve
             }
@@ -1221,7 +1384,7 @@ object CanonPhotoProcessor {
             else -> 0.64f
         }
         val sharpenAmount = (baseSharpen * sensorSharpenScale).coerceIn(0.22f, 0.80f)
-        val sharpenNoiseGate = if (capturedIso > 600) 9 else 5
+        val sharpenNoiseGate = (if (capturedIso > 600) 9 else if (capturedIso > 320) 6 else 5) + sharpenGateOffset
 
         val jobs = (0 until cores).map { band ->
             async(Dispatchers.Default) {
@@ -1246,8 +1409,13 @@ object CanonPhotoProcessor {
                     val rowD = min(readH - 1, ly + 1) * w
                     val outOff = (y - yStart) * w
 
-                    val my = (y * (mapH - 1)) / h
-                    val mapRowOff = my * mapW
+                    // Bilinear Y coordinates for smooth proxy map lookup (eliminates 128px blockiness)
+                    val fy = (y.toFloat() * (mapH - 1)) / h.toFloat()
+                    val my0 = fy.toInt().coerceIn(0, mapH - 1)
+                    val my1 = min(mapH - 1, my0 + 1)
+                    val wy = fy - my0
+                    val rowM0 = my0 * mapW
+                    val rowM1 = my1 * mapW
 
                     for (x in 0 until w) {
                         val p = inBand[rowC + x]
@@ -1258,21 +1426,35 @@ object CanonPhotoProcessor {
                         val cLuma255 = (r * 77 + g * 150 + b * 29) ushr 8
                         val cLumaNorm = cLuma255 / 255f
 
-                        // 1. Multi-Scale Local Clarity + Balanced Smart HDR
-                        val mx = (x * (mapW - 1)) / w
-                        val localAvg = localLumaMap[mapRowOff + mx]
+                        // 1. Halo-Free Edge-Gated Local Clarity + Pixel-Safe Smart HDR (v19.1)
+                        val fx = (x.toFloat() * (mapW - 1)) / w.toFloat()
+                        val mx0 = fx.toInt().coerceIn(0, mapW - 1)
+                        val mx1 = min(mapW - 1, mx0 + 1)
+                        val wx = fx - mx0
+                        val topAvg = localLumaMap[rowM0 + mx0] * (1f - wx) + localLumaMap[rowM0 + mx1] * wx
+                        val botAvg = localLumaMap[rowM1 + mx0] * (1f - wx) + localLumaMap[rowM1 + mx1] * wx
+                        val localAvg = topAvg * (1f - wy) + botAvg * wy
 
-                        // Local Clarity boosts midtone separation (cLuma - localAvg) weighted by bell curve 4*x*(1-x)
+                        // Edge-similarity gate: approaches 0.0 across high-contrast boundaries (dark object vs light wall)
+                        // so blurred shadow/highlight maps NEVER bleed glowing halos onto adjacent surfaces!
+                        val lumaDiff = cLumaNorm - localAvg
+                        val absDiff = abs(lumaDiff)
+                        val edgeSim = (1f - absDiff / 0.16f).coerceIn(0f, 1f)
+
+                        // Edge-gated Local Clarity: boosts subtle texture contrast, suppresses halos on silhouettes
                         val midWeight = 4f * cLumaNorm * (1f - cLumaNorm)
-                        val clarityDelta = ((cLumaNorm - localAvg) * clarityAmount * midWeight * 255f).toInt()
-                            .coerceIn(-20, 20)
+                        val clarityDelta = (lumaDiff * edgeSim * clarityAmount * midWeight * 255f).toInt()
+                            .coerceIn(-12, 12)
+
+                        // Pixel-safe HDR luminance: uses pixel's own luminance at edges, gentle local blend on smooth surfaces
+                        val hdrLuma = cLumaNorm * (1f - 0.30f * edgeSim) + localAvg * (0.30f * edgeSim)
 
                         var gain = 1f
                         if (enableSmartHdr && hdrStrength > 0.05f) {
-                            if (localAvg < 0.42f) {
-                                gain = 1f + shadowGain * ((0.42f - localAvg) / 0.42f).pow(1.7f)
-                            } else if (localAvg > 0.66f) {
-                                gain = 1f - highlightCompress * ((localAvg - 0.66f) / 0.34f).pow(1.35f)
+                            if (hdrLuma < 0.42f) {
+                                gain = 1f + shadowGain * ((0.42f - hdrLuma) / 0.42f).pow(1.85f)
+                            } else if (hdrLuma > 0.68f) {
+                                gain = 1f - highlightCompress * ((hdrLuma - 0.68f) / 0.32f).pow(1.45f)
                             }
                         }
 
@@ -1326,11 +1508,12 @@ object CanonPhotoProcessor {
                             ng = max(0, ng - 3)
                             nb = min(255, nb + 4)
                         }
-                        // Google Night Sight + OPPO Ultra Night: suppress purple/green shadow chroma noise in deep blacks (< 58)
-                        if (isNightMode) {
+                        // Deep shadow chroma noise suppression (Night Sight + ISOCELL JN1 indoor high-ISO)
+                        if (isNightMode || suppressIndoorShadowChroma) {
                             val nLuma = (nr * 77 + ng * 150 + nb * 29) ushr 8
-                            if (nLuma < 58) {
-                                val desat = ((58 - nLuma) / 58f) * 0.55f
+                            if (nLuma < shadowChromaThreshold) {
+                                val strength = if (isNightMode) 0.56f else 0.42f
+                                val desat = ((shadowChromaThreshold - nLuma) / shadowChromaThreshold.toFloat()) * strength
                                 val keep = 1f - desat
                                 nr = (nr * keep + nLuma * desat).toInt().coerceIn(0, 255)
                                 ng = (ng * keep + nLuma * desat).toInt().coerceIn(0, 255)

@@ -32,6 +32,8 @@ import com.lunacamera.app.color.PhotoColorStyle
 import com.lunacamera.app.color.RawBayerFrame
 import com.lunacamera.app.color.RawMetadata
 import com.lunacamera.app.color.RawNightSightProcessor
+import com.lunacamera.app.color.YuvSensorConverter
+import com.lunacamera.app.color.YuvSensorFrame
 import com.lunacamera.app.hardware.CameraDeviceResolver
 import com.lunacamera.app.hardware.DeviceProfile
 import com.lunacamera.app.hardware.GyroStabilizer
@@ -97,6 +99,7 @@ class LunaCameraEngine(
     private val burstLock = Any()
     private val burstFrames = mutableListOf<ByteArray>()
     private val rawBurstFrames = mutableListOf<RawBayerFrame>()
+    private val yuvBurstFrames = mutableListOf<YuvSensorFrame>()
     @Volatile private var lastWbGainR: Float = 1.85f
     @Volatile private var lastWbGainG: Float = 1.00f
     @Volatile private var lastWbGainB: Float = 1.55f
@@ -316,8 +319,8 @@ class LunaCameraEngine(
                 },
                 temporal3dnrStrength = when {
                     currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO -> 0.74f
-                    lastSensorIso >= 450 -> 0.58f
-                    lastSensorIso >= 220 -> 0.40f
+                    lastSensorIso >= 450 -> 0.60f
+                    lastSensorIso >= sensorTune.videoTemporal3dnrIsoThreshold -> 0.44f
                     else -> 0.0f
                 }
             )
@@ -488,33 +491,33 @@ class LunaCameraEngine(
                 outputConfigs.add(OutputConfiguration(rReader.surface))
             }
 
-            val captureSize = chooseStillCaptureSize(chars)
-            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 8)
+            val captureSize = chooseYuvStillCaptureSize(chars)
+            // v20.0 Direct Uncompressed Sensor/ISP YUV_420_888 Stream (zero ISP JPEG compression loss!)
+            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 6)
             reader.setOnImageAvailableListener({ r ->
                 val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
-                val buffer = image.planes[0].buffer
-                val bytes = ByteArray(buffer.remaining())
-                buffer.get(bytes)
+                val outOrient = computeOutputOrientationDegrees(chars)
+                val yuvFrame = YuvSensorConverter.extractFrame(image, outOrient)
                 image.close()
 
-                var completedBurst: Pair<List<ByteArray>, Boolean>? = null
+                var completedYuv: Pair<List<YuvSensorFrame>, Boolean>? = null
                 synchronized(burstLock) {
                     if (isCollectingBurst) {
-                        burstFrames.add(bytes)
-                        if (burstFrames.size >= expectedBurstCount) {
-                            completedBurst = burstFrames.toList() to burstHasUnderexposedFrame
-                            burstFrames.clear()
+                        yuvBurstFrames.add(yuvFrame)
+                        if (yuvBurstFrames.size >= expectedBurstCount) {
+                            completedYuv = yuvBurstFrames.toList() to burstHasUnderexposedFrame
+                            yuvBurstFrames.clear()
                             isCollectingBurst = false
                             burstHasUnderexposedFrame = false
                         }
                     } else {
-                        completedBurst = listOf(bytes) to false
+                        completedYuv = listOf(yuvFrame) to false
                     }
                 }
-                completedBurst?.let { (frames, hasHighlightFrame) ->
+                completedYuv?.let { (frames, hasHighlightFrame) ->
                     burstWatchdogRunnable?.let { handler.removeCallbacks(it) }
                     burstWatchdogRunnable = null
-                    processAndSaveCapturedBurst(frames, hasHighlightFrame)
+                    processAndSaveYuvBurst(frames, hasHighlightFrame)
                 }
             }, handler)
             imageReader = reader
@@ -613,7 +616,7 @@ class LunaCameraEngine(
                     } else if (!smartAf.isUserTapLocked) {
                         val faces = result.get(android.hardware.camera2.CaptureResult.STATISTICS_FACES)
                         val activeArray = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                        val faceRect = smartAf.computeFaceMeteringIfNeeded(faces, activeArray)
+                        val faceRect = smartAf.computeFaceMeteringIfNeeded(faces, activeArray, activeSensorTuning().afMeteringPaddingRatio)
                         if (faceRect != null) {
                             runCatching {
                                 activeBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(faceRect))
@@ -708,6 +711,12 @@ class LunaCameraEngine(
             val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
             if (hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val distModes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
+                if (distModes.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)) {
+                    builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+                }
             }
             val shadingModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
             if (shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
@@ -1012,6 +1021,7 @@ class LunaCameraEngine(
             synchronized(burstLock) {
                 burstFrames.clear()
                 rawBurstFrames.clear()
+                yuvBurstFrames.clear()
                 expectedBurstCount = burstCount
                 isCollectingBurst = burstCount > 1
                 burstHasUnderexposedFrame = usePixelHighlightBracket && !useRawNightNow
@@ -1134,7 +1144,7 @@ class LunaCameraEngine(
                             onCapturingChanged?.invoke(false)
                             // v16.0 Burst Watchdog: if HAL dropped a frame, flush collected frames after 650ms!
                             val watchdog = Runnable {
-                                var partialJpeg: Pair<List<ByteArray>, Boolean>? = null
+                                var partialYuv: Pair<List<YuvSensorFrame>, Boolean>? = null
                                 var partialRaw: List<RawBayerFrame>? = null
                                 synchronized(burstLock) {
                                     if (isCollectingBurst) {
@@ -1142,15 +1152,15 @@ class LunaCameraEngine(
                                         if (rawBurstFrames.isNotEmpty()) {
                                             partialRaw = rawBurstFrames.toList()
                                             rawBurstFrames.clear()
-                                        } else if (burstFrames.isNotEmpty()) {
-                                            partialJpeg = burstFrames.toList() to false
-                                            burstFrames.clear()
+                                        } else if (yuvBurstFrames.isNotEmpty()) {
+                                            partialYuv = yuvBurstFrames.toList() to false
+                                            yuvBurstFrames.clear()
                                         }
                                         burstHasUnderexposedFrame = false
                                     }
                                 }
                                 partialRaw?.let { processAndSaveRawNightBurst(it, chars) }
-                                partialJpeg?.let { (f, h) -> processAndSaveCapturedBurst(f, h) }
+                                partialYuv?.let { (f, h) -> processAndSaveYuvBurst(f, h) }
                             }
                             burstWatchdogRunnable?.let { handler.removeCallbacks(it) }
                             burstWatchdogRunnable = watchdog
@@ -1230,6 +1240,10 @@ class LunaCameraEngine(
                         sensorSharpenScale = sensorTune.photoSharpenScale,
                         sensorClarityScale = sensorTune.clarityScale,
                         sensorDehazeScale = sensorTune.dehazeScale,
+                        sensorGreenTrim = sensorTune.greenCastTrim,
+                        sensorHighlightKnee = sensorTune.highlightShoulderKnee,
+                        sensorShadowChromaThreshold = sensorTune.shadowChromaSuppressThreshold,
+                        sensorSharpenGateOffset = sensorTune.sharpenNoiseGateOffset,
                         target16MpSuperRes = true,
                         isNightSight = true,
                         isIqooMediaTek = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN),
@@ -1265,6 +1279,128 @@ class LunaCameraEngine(
                 }
             } catch (e: Exception) {
                 onStatusMessage?.invoke("Lỗi xử lý RAW Đêm: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    private fun chooseYuvStillCaptureSize(chars: CameraCharacteristics): Size {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+        if (yuvSizes.isEmpty()) return chooseStillCaptureSize(chars)
+
+        val fourThree = yuvSizes.filter {
+            val ratio = it.width.toFloat() / it.height.toFloat()
+            abs(ratio - (4f / 3f)) < 0.08f
+        }
+        val pool = if (fourThree.isNotEmpty()) fourThree else yuvSizes.toList()
+
+        // Samsung ISOCELL JN1 (iQOO Z10x): lock to native 4-in-1 Tetrapixel 12.5MP (4080x3072, 1.28um)
+        // instead of noisy remosaiced 50MP (0.64um), then upscale cleanly via Catmull-Rom 16MP SuperRes!
+        if (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN && !isFrontCamera) {
+            val tetrapixel12Mp = pool.filter { sz ->
+                val mp = sz.width.toLong() * sz.height.toLong()
+                mp in 11_000_000L..14_000_000L
+            }.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            if (tetrapixel12Mp != null) return tetrapixel12Mp
+        }
+
+        return pool.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: chooseStillCaptureSize(chars)
+    }
+
+    private fun processAndSaveYuvBurst(frames: List<YuvSensorFrame>, hasHighlightFrame: Boolean) {
+        val mode = currentMode
+        val front = isFrontCamera
+        val settings = currentSettings
+        val bokehAperture = currentBokehAperture
+        val fx = lastFocusNormalizedX
+        val fy = lastFocusNormalizedY
+        val wbOffset = wbShaderWarmthOffset(currentManual.whiteBalance)
+        val hdrMode = currentManual.hdrMode
+        val sensorTune = activeSensorTuning()
+
+        processingScope.launch {
+            try {
+                val effectiveStyle = if (mode == CaptureMode.PORTRAIT) {
+                    PhotoColorStyle.CANON_PORTRAIT
+                } else {
+                    settings.photoColorStyle
+                }
+                val bokehStrength = ((5.6f - bokehAperture) / (5.6f - 1.4f)).coerceIn(0.15f, 1.0f)
+                val hdrStrength = when (hdrMode) {
+                    HdrMode.ON -> 0.72f
+                    HdrMode.AUTO -> 0.56f
+                    HdrMode.OFF -> 0.0f
+                }
+
+                val hdrSuffix = if (hdrMode != HdrMode.OFF) " • HDR" else ""
+                val finalBitmap = CanonPhotoProcessor.processYuvBurstToBitmap(
+                    frames = frames,
+                    options = CanonPhotoProcessor.ProcessOptions(
+                        style = effectiveStyle,
+                        deviceWarmthBias = sensorTune.canonWarmthBias,
+                        manualWbWarmthOffset = wbOffset,
+                        capturedIso = currentManual.isoValue ?: lastSensorIso,
+                        enableSmartHdr = hdrMode != HdrMode.OFF,
+                        hdrStrength = hdrStrength,
+                        shadowSliderBias = currentManual.shadowSliderBias,
+                        hasUnderexposedHighlightFrame = hasHighlightFrame,
+                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT && shakeAtShutter < 0.15f),
+                        sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
+                        sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
+                        sensorSharpenScale = sensorTune.photoSharpenScale,
+                        sensorClarityScale = sensorTune.clarityScale,
+                        sensorDehazeScale = sensorTune.dehazeScale,
+                        sensorGreenTrim = sensorTune.greenCastTrim,
+                        sensorHighlightKnee = sensorTune.highlightShoulderKnee,
+                        sensorShadowChromaThreshold = sensorTune.shadowChromaSuppressThreshold,
+                        sensorSharpenGateOffset = sensorTune.sharpenNoiseGateOffset,
+                        target16MpSuperRes = (!front && (mode == CaptureMode.PHOTO_16MP || mode == CaptureMode.NIGHT_SIGHT)),
+                        isNightSight = (mode == CaptureMode.NIGHT_SIGHT),
+                        isIqooMediaTek = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN),
+                        isAutoWb = (currentManual.whiteBalance == WhiteBalanceOption.AUTO),
+                        applyPortraitEnhancement = (mode == CaptureMode.PORTRAIT),
+                        applyBokehBlur = (mode == CaptureMode.BOKEH),
+                        bokehStrength = bokehStrength,
+                        mirrorHorizontal = (front && settings.mirrorFrontPhoto),
+                        focusPointNormalizedX = fx,
+                        focusPointNormalizedY = fy,
+                        jpegQuality = 93
+                    )
+                )
+
+                val savedUri = withContext(Dispatchers.IO) {
+                    if (finalBitmap != null) {
+                        try {
+                            MediaSaver.saveBitmapDirect(
+                                context = context,
+                                bitmap = finalBitmap,
+                                jpegQuality = 93,
+                                modeTag = mode.name,
+                                colorProfileTag = "${effectiveStyle.badge}$hdrSuffix • YUV"
+                            )
+                        } finally {
+                            finalBitmap.recycle()
+                        }
+                    } else null
+                }
+
+                if (savedUri != null) {
+                    onMediaSaved?.invoke(savedUri)
+                    val modeText = when (mode) {
+                        CaptureMode.NIGHT_SIGHT -> "Đã lưu ảnh Chụp đêm 16MP (YUV gốc)$hdrSuffix"
+                        CaptureMode.PHOTO_16MP -> "Đã lưu ảnh 16MP (YUV gốc cảm biến)$hdrSuffix"
+                        CaptureMode.ULTRAWIDE -> "Đã lưu ảnh góc siêu rộng 0.5x$hdrSuffix"
+                        CaptureMode.PORTRAIT -> "Đã lưu ảnh Chân dung AI$hdrSuffix"
+                        CaptureMode.BOKEH -> "Đã lưu ảnh Xóa phông f/${"%.1f".format(bokehAperture)}$hdrSuffix"
+                        CaptureMode.VIDEO -> "Đã lưu ảnh"
+                    }
+                    onStatusMessage?.invoke(modeText)
+                } else {
+                    onStatusMessage?.invoke("Không thể lưu ảnh vào thư viện")
+                }
+            } catch (e: Exception) {
+                onStatusMessage?.invoke("Lỗi xử lý ảnh YUV: ${e.localizedMessage}")
             }
         }
     }
@@ -1313,6 +1449,10 @@ class LunaCameraEngine(
                         sensorSharpenScale = sensorTune.photoSharpenScale,
                         sensorClarityScale = sensorTune.clarityScale,
                         sensorDehazeScale = sensorTune.dehazeScale,
+                        sensorGreenTrim = sensorTune.greenCastTrim,
+                        sensorHighlightKnee = sensorTune.highlightShoulderKnee,
+                        sensorShadowChromaThreshold = sensorTune.shadowChromaSuppressThreshold,
+                        sensorSharpenGateOffset = sensorTune.sharpenNoiseGateOffset,
                         target16MpSuperRes = (!front && (mode == CaptureMode.PHOTO_16MP || mode == CaptureMode.NIGHT_SIGHT)),
                         isNightSight = (mode == CaptureMode.NIGHT_SIGHT),
                         isIqooMediaTek = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN),
@@ -1573,8 +1713,13 @@ class LunaCameraEngine(
         if (sizes.isEmpty()) return Size(1920, 1080)
 
         if (currentMode == CaptureMode.VIDEO) {
-            val targetW = currentVideoQuality.width
-            val targetH = currentVideoQuality.height
+            // v20.0 Hardware 4K-to-1080p Sensor Supersampling on Pixel 7a (Tensor G2):
+            // Pulls native 3840x2160 from IMX787 sensor even in 1080p30 mode and downscales on GPU for 2x sharper 1080p!
+            val wantSupersampled4k = (profile.tier == SupportedHardwareTier.GOOGLE_PIXEL_7A &&
+                !isFrontCamera &&
+                currentVideoQuality == VideoQuality.FHD_30)
+            val targetW = if (wantSupersampled4k) 3840 else currentVideoQuality.width
+            val targetH = if (wantSupersampled4k) 2160 else currentVideoQuality.height
             val exact = sizes.firstOrNull { it.width == targetW && it.height == targetH }
             if (exact != null) return exact
             // Prefer largest 16:9 stream <= targetW so we maximize real sensor detail without upscaling small preview buffers
