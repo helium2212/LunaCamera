@@ -62,6 +62,8 @@ object CanonPhotoProcessor {
         val sensorDehazeScale: Float = 1.0f,
         val target16MpSuperRes: Boolean = true,
         val isNightSight: Boolean = false,
+        val isIqooMediaTek: Boolean = false,
+        val isAutoWb: Boolean = true,
         val applyPortraitEnhancement: Boolean,
         val applyBokehBlur: Boolean,
         val bokehStrength: Float,
@@ -136,33 +138,20 @@ object CanonPhotoProcessor {
 
         // Stage 0C: Pixel HDR+ Exposure Fusion (blends unclipped highlights from underexposed frame)
         if (highlightFrameBytes != null && options.enableSmartHdr) {
-            fuseUnderexposedHighlightsInPlace(bitmap, highlightFrameBytes)
+            ExposureFusionHdrEngine.fuseHighlightsPyramidInPlace(bitmap, highlightFrameBytes)
         }
 
         bitmap = orientAndMirrorMutable(bitmap, exifOrientation, options.mirrorHorizontal)
 
-        // Stage 1: Enhanced ISO- & Shadow-Adaptive 2-Pass Bilateral Denoise (v13.0)
-        // Always runs clean chroma+gentle luma pass from ISO >= 100; runs a 2nd shadow-cleaning pass at ISO >= 500 or Night!
+        // Stage 1: v14.0 Multi-Scale Guided Edge-Preserving Luminance + 2-Scale Chroma Denoiser
         val isLowLight = options.isNightSight || options.capturedIso >= 600
-        if (options.capturedIso >= 100 || options.isNightSight) {
-            val nightBoost = if (options.isNightSight) 1.30f else 1.12f
-            val effIso = if (options.isNightSight) max(options.capturedIso, 950) else options.capturedIso
-            applyAdaptiveLumaChromaDenoiseParallel(
-                bitmap = bitmap,
-                capturedIso = effIso,
-                lumaScale = options.sensorLumaDenoiseScale * nightBoost,
-                chromaScale = options.sensorChromaDenoiseScale * (if (isLowLight) 1.45f else 1.18f)
-            )
-            // Second targeted shadow & chroma polish pass in indoor/night lighting (kills stubborn grain without blurring edges!)
-            if (isLowLight) {
-                applyAdaptiveLumaChromaDenoiseParallel(
-                    bitmap = bitmap,
-                    capturedIso = (effIso * 0.75f).toInt(),
-                    lumaScale = options.sensorLumaDenoiseScale * 0.72f,
-                    chromaScale = options.sensorChromaDenoiseScale * 1.40f
-                )
-            }
-        }
+        MultiScaleGuidedDenoiser.denoiseInPlace(
+            bitmap = bitmap,
+            capturedIso = options.capturedIso,
+            lumaScale = options.sensorLumaDenoiseScale,
+            chromaScale = options.sensorChromaDenoiseScale,
+            isNightMode = isLowLight
+        )
 
         // Stage 2: Unified 16MP Pipeline (Pixel Binning for >16.5MP sensors + NEON Super-Resolution Interpolation for 12MP sensors like iQOO Z10x!)
         if (options.target16MpSuperRes) {
@@ -180,23 +169,38 @@ object CanonPhotoProcessor {
             }
         }
 
-        // Stage 3: Native Skia Canon EOS Color Calibration Matrix + Saturation
+        // Stage 3: v14.0 Hybrid Gray-Edge + White-Patch Smart AWB fused into Native Skia Canon Color Matrix
+        val awbGains = if (options.isAutoWb) {
+            SmartAwbEngine.estimateRefinementGains(
+                bitmap = bitmap,
+                isPortraitMode = options.applyPortraitEnhancement,
+                isIqooMediaTek = options.isIqooMediaTek
+            )
+        } else {
+            AwbGains(1.0f, 1.0f, 1.0f)
+        }
+
         applyNativeCanonMatrixInPlace(
             bitmap = bitmap,
             style = options.style,
             warmthBias = options.deviceWarmthBias,
             wbOffset = options.manualWbWarmthOffset,
+            awbGains = awbGains,
             portraitBoost = options.applyPortraitEnhancement
         )
 
-        // Stage 4: Crystal Clarity + Google Night Sight / OPPO Ultra Night Tone Mapping + Canon Filmic LUT + CAS Sharpening
+        // Stage 4: v14.0 Adaptive Dynamic-Range HDR + Crystal Clarity + Canon Filmic LUT + CAS Sharpening
+        val effectiveHdrStrength = if (options.enableSmartHdr) {
+            ExposureFusionHdrEngine.analyzeSceneDynamicRange(bitmap, options.hdrStrength).adaptiveHdrStrength
+        } else 0.0f
+
         applyParallelCrystalClarityHdrAndSharpen(
             bitmap = bitmap,
             style = options.style,
             capturedIso = options.capturedIso,
             portraitBoost = options.applyPortraitEnhancement,
             enableSmartHdr = options.enableSmartHdr,
-            hdrStrength = options.hdrStrength,
+            hdrStrength = effectiveHdrStrength,
             shadowSliderBias = options.shadowSliderBias,
             sensorSharpenScale = options.sensorSharpenScale,
             sensorClarityScale = options.sensorClarityScale,
@@ -920,12 +924,13 @@ object CanonPhotoProcessor {
         style: PhotoColorStyle,
         warmthBias: Float,
         wbOffset: Float,
+        awbGains: AwbGains,
         portraitBoost: Boolean
     ) {
         val effectiveWarmth = (warmthBias + wbOffset).coerceIn(0.88f, 1.24f)
-        val rGain = (1.030f * effectiveWarmth).coerceIn(0.96f, 1.12f)
-        val gGain = if (portraitBoost) 0.992f else 0.996f
-        val bGain = (0.975f / effectiveWarmth).coerceIn(0.88f, 1.06f)
+        val rGain = (1.030f * effectiveWarmth * awbGains.rGain).coerceIn(0.90f, 1.18f)
+        val gGain = ((if (portraitBoost) 0.992f else 0.996f) * awbGains.gGain).coerceIn(0.94f, 1.04f)
+        val bGain = ((0.975f / effectiveWarmth) * awbGains.bGain).coerceIn(0.84f, 1.14f)
 
         // Reduced additive offsets vs v4 so shadows stay pure black (crystal clear, never milky!)
         val canonArray = when (style) {

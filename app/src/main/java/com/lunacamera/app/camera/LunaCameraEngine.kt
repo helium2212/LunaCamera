@@ -53,6 +53,7 @@ class LunaCameraEngine(
 
     private val glRenderer = LunaGlVideoRenderer()
     private val gyroStabilizer = GyroStabilizer(context)
+    private val smartAf = SmartAutofocusController()
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -205,8 +206,8 @@ class LunaCameraEngine(
             currentMode == CaptureMode.VIDEO &&
             !isFrontCamera &&
             isNonOisHardware
-        // TDD Section 4.2: keep Gyroscope active in still photo mode on non-OIS iQOO Z10x for 1/20s Gyro Shutter Lock!
-        val wantGyroSensor = wantVideoEis || (isNonOisHardware && !isFrontCamera)
+        // Keep Gyroscope active on rear camera for BOTH iQOO Z10x EIS/Shutter Lock AND v14.0 Smart AF Motion Unlock!
+        val wantGyroSensor = wantVideoEis || !isFrontCamera
 
         if (wantGyroSensor) {
             if (!gyroStabilizer.isEnabled) gyroStabilizer.start()
@@ -262,26 +263,11 @@ class LunaCameraEngine(
                 builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
                 session.capture(builder.build(), previewAfTrackerCallback, handler)
 
-                // Keep AF_MODE_AUTO active so Dual-Pixel PDAF locks cleanly, then return to CAF after 750ms
+                // v14.0 Smart AF: hold tap-to-focus lock while phone is steady; SmartAutofocusController
+                // automatically unlocks back to Continuous PDAF the instant user pans/moves!
+                smartAf.onUserTapFocus()
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                 session.setRepeatingRequest(builder.build(), previewAfTrackerCallback, handler)
-
-                if (currentManual.focusNormalized == null) {
-                    val resetTask = Runnable {
-                        runCatching {
-                            val activeSession = captureSession ?: return@Runnable
-                            val activeBuilder = previewRequestBuilder ?: return@Runnable
-                            activeBuilder.set(
-                                CaptureRequest.CONTROL_AF_MODE,
-                                if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                                else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                            )
-                            activeSession.setRepeatingRequest(activeBuilder.build(), previewAfTrackerCallback, handler)
-                        }
-                    }
-                    tapAfResetRunnable = resetTask
-                    handler.postDelayed(resetTask, if (currentMode == CaptureMode.VIDEO) 450L else 750L)
-                }
             }
         }
     }
@@ -329,6 +315,12 @@ class LunaCameraEngine(
                 manualWbWarmthOffset = wbOffset,
                 hdrActive = hdrActive || (currentMode == CaptureMode.NIGHT_SIGHT),
                 shadowSliderOffset = currentManual.shadowSliderBias * 0.45f + (if (currentMode == CaptureMode.NIGHT_SIGHT) 0.14f else 0f)
+            ).copy(
+                videoDenoiseStrength = when {
+                    currentMode == CaptureMode.NIGHT_SIGHT -> 0.45f
+                    lastSensorIso >= 500 -> 0.30f
+                    else -> 0.0f
+                }
             )
         }
         glRenderer.updateColorParams(shaderParams)
@@ -510,6 +502,37 @@ class LunaCameraEngine(
             }
             result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.let {
                 if (it > 0L) lastSensorExposureNs = it
+            }
+
+            // v14.0 Smart AF: 1) Gyro-Motion Tap Unlock, 2) Live Hardware Face-Priority AF/AE Metering
+            if (currentManual.focusNormalized == null) {
+                val activeBuilder = previewRequestBuilder
+                val activeChars = currentCharacteristics
+                if (activeBuilder != null && activeChars != null) {
+                    if (smartAf.shouldUnlockTapFocus(gyroStabilizer.shakeMagnitudeRadPerSec, currentMode == CaptureMode.VIDEO)) {
+                        runCatching {
+                            activeBuilder.set(
+                                CaptureRequest.CONTROL_AF_MODE,
+                                if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                            )
+                            activeBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+                            activeBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+                            session.setRepeatingRequest(activeBuilder.build(), this, cameraHandler)
+                        }
+                    } else if (!smartAf.isUserTapLocked) {
+                        val faces = result.get(android.hardware.camera2.CaptureResult.STATISTICS_FACES)
+                        val activeArray = activeChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                        val faceRect = smartAf.computeFaceMeteringIfNeeded(faces, activeArray)
+                        if (faceRect != null) {
+                            runCatching {
+                                activeBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(faceRect))
+                                activeBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceRect))
+                                session.setRepeatingRequest(activeBuilder.build(), this, cameraHandler)
+                            }
+                        }
+                    }
+                }
             }
             // TDD Section 5: Pixel 7a 4K@60fps Thermal Guard (checked every 3 seconds)
             if (isRecordingInternal && currentVideoQuality == VideoQuality.UHD_4K_60) {
@@ -1019,6 +1042,8 @@ class LunaCameraEngine(
                         sensorDehazeScale = sensorTune.dehazeScale,
                         target16MpSuperRes = (!front && (mode == CaptureMode.PHOTO_16MP || mode == CaptureMode.NIGHT_SIGHT)),
                         isNightSight = (mode == CaptureMode.NIGHT_SIGHT),
+                        isIqooMediaTek = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN),
+                        isAutoWb = (currentManual.whiteBalance == WhiteBalanceOption.AUTO),
                         applyPortraitEnhancement = (mode == CaptureMode.PORTRAIT),
                         applyBokehBlur = (mode == CaptureMode.BOKEH),
                         bokehStrength = bokehStrength,

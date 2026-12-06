@@ -706,19 +706,43 @@ void main() {
 
     vec3 col = texture(sTexture, vTexCoord).rgb;
 
-    // Real-time GPU Edge-Preserving Spatial Denoiser for low-light / PureVideo (zero frame drop)
+    // v14.0 Real-Time YCbCr-Separated Joint-Bilateral Preview & Video Denoiser:
+    // Smooths chroma blotches strongly while keeping luminance edges razor-sharp!
     if (uVideoDenoise > 0.01) {
         vec3 dnN = texture(sTexture, vTexCoord + vec2(0.0, uTexelSize.y * 1.5)).rgb;
         vec3 dnS = texture(sTexture, vTexCoord - vec2(0.0, uTexelSize.y * 1.5)).rgb;
         vec3 dnE = texture(sTexture, vTexCoord + vec2(uTexelSize.x * 1.5, 0.0)).rgb;
         vec3 dnW = texture(sTexture, vTexCoord - vec2(uTexelSize.x * 1.5, 0.0)).rgb;
-        float sigma = 0.055 + uVideoDenoise * 0.065;
-        float wN = exp(-dot(dnN - col, dnN - col) / (sigma * sigma));
-        float wS = exp(-dot(dnS - col, dnS - col) / (sigma * sigma));
-        float wE = exp(-dot(dnE - col, dnE - col) / (sigma * sigma));
-        float wW = exp(-dot(dnW - col, dnW - col) / (sigma * sigma));
-        vec3 filtered = (col * 1.5 + dnN * wN + dnS * wS + dnE * wE + dnW * wW) / (1.5 + wN + wS + wE + wW);
-        col = mix(col, filtered, clamp(uVideoDenoise, 0.0, 0.85));
+
+        vec3 lumaW = vec3(0.299, 0.587, 0.114);
+        float cY = dot(col, lumaW);
+        float yN = dot(dnN, lumaW);
+        float yS = dot(dnS, lumaW);
+        float yE = dot(dnE, lumaW);
+        float yW = dot(dnW, lumaW);
+
+        // Tight luminance sigma preserves edges; wider chroma sigma kills color noise!
+        float sigY = 0.032 + uVideoDenoise * 0.042;
+        float sigC = 0.085 + uVideoDenoise * 0.095;
+        float invSigY2 = 1.0 / (sigY * sigY);
+        float invSigC2 = 1.0 / (sigC * sigC);
+
+        float wyN = exp(-(yN - cY) * (yN - cY) * invSigY2);
+        float wyS = exp(-(yS - cY) * (yS - cY) * invSigY2);
+        float wyE = exp(-(yE - cY) * (yE - cY) * invSigY2);
+        float wyW = exp(-(yW - cY) * (yW - cY) * invSigY2);
+        float cleanY = (cY * 1.8 + yN * wyN + yS * wyS + yE * wyE + yW * wyW) / (1.8 + wyN + wyS + wyE + wyW);
+
+        float wcN = exp(-(yN - cY) * (yN - cY) * invSigC2);
+        float wcS = exp(-(yS - cY) * (yS - cY) * invSigC2);
+        float wcE = exp(-(yE - cY) * (yE - cY) * invSigC2);
+        float wcW = exp(-(yW - cY) * (yW - cY) * invSigC2);
+        vec3 cleanRgb = (col * 1.2 + dnN * wcN + dnS * wcS + dnE * wcE + dnW * wcW) / (1.2 + wcN + wcS + wcE + wcW);
+        float cleanRgbY = dot(cleanRgb, lumaW);
+
+        // Recombine sharp guided luminance + silky-clean chroma
+        vec3 ycbcrClean = clamp(cleanRgb + vec3(cleanY - cleanRgbY), 0.0, 1.0);
+        col = mix(col, ycbcrClean, clamp(uVideoDenoise, 0.0, 0.88));
     }
 
     // FidelityFX-inspired Contrast Adaptive Sharpening (CAS) for razor-sharp, halo-free 4K/1080p video
