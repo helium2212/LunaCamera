@@ -20,6 +20,15 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+/**
+ * OpenGL ES 3.0 Dual-Surface EGL Renderer (v2).
+ *
+ * Fixes from v1:
+ * - Accurate sensor-orientation rotation matrix (90 deg rear / 270 deg front) for Portrait viewfinder.
+ * - Zero-distortion Center-Crop aspect ratio scaling between camera buffer (4:3 or 16:9) and screen (20:9).
+ * - Proper 1:1 unstretched landscape frame delivery to MediaRecorder (paired with MP4 orientationHint).
+ * - Automatic EGL fallback if ES3 recordable config is unavailable on a specific GPU driver.
+ */
 class LunaGlVideoRenderer {
 
     private var glThread: HandlerThread? = null
@@ -54,9 +63,13 @@ class LunaGlVideoRenderer {
 
     private var previewWidth: Int = 1080
     private var previewHeight: Int = 1920
+    private var streamBufferWidth: Int = 1440
+    private var streamBufferHeight: Int = 1080
     private var recorderWidth: Int = 1920
     private var recorderHeight: Int = 1080
 
+    @Volatile
+    private var sensorOrientationDeg: Int = 90
     @Volatile
     private var isRecordingActive: Boolean = false
     @Volatile
@@ -78,8 +91,9 @@ class LunaGlVideoRenderer {
         shaderParamsRef.set(params)
     }
 
-    fun setFrontMirrored(mirrored: Boolean) {
-        isFrontMirrored = mirrored
+    fun setCameraGeometry(sensorOrientationDegrees: Int, frontMirrored: Boolean) {
+        sensorOrientationDeg = sensorOrientationDegrees
+        isFrontMirrored = frontMirrored
     }
 
     fun initialize(
@@ -87,11 +101,17 @@ class LunaGlVideoRenderer {
         surfaceWidth: Int,
         surfaceHeight: Int,
         bufferWidth: Int,
-        bufferHeight: Int
+        bufferHeight: Int,
+        sensorOrientationDegrees: Int,
+        frontMirrored: Boolean
     ): Surface {
         release()
         previewWidth = surfaceWidth.coerceAtLeast(1)
         previewHeight = surfaceHeight.coerceAtLeast(1)
+        streamBufferWidth = bufferWidth.coerceAtLeast(1)
+        streamBufferHeight = bufferHeight.coerceAtLeast(1)
+        sensorOrientationDeg = sensorOrientationDegrees
+        isFrontMirrored = frontMirrored
 
         glThread = HandlerThread("LunaGLRenderer").apply { start() }
         glHandler = Handler(glThread!!.looper)
@@ -133,8 +153,8 @@ class LunaGlVideoRenderer {
         glHandler?.post {
             try {
                 destroyRecorderSurfaceInternal()
-                recorderWidth = width
-                recorderHeight = height
+                recorderWidth = width.coerceAtLeast(1)
+                recorderHeight = height.coerceAtLeast(1)
                 val config = eglConfig
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY && config != null) {
                     val attribs = intArrayOf(EGL14.EGL_NONE)
@@ -225,7 +245,10 @@ class LunaGlVideoRenderer {
         val version = IntArray(2)
         EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
 
-        val attribList = intArrayOf(
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+
+        val es3Attribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -234,10 +257,22 @@ class LunaGlVideoRenderer {
             EGL_RECORDABLE_ANDROID, 1,
             EGL14.EGL_NONE
         )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
-        eglConfig = configs[0] ?: error("Unable to select EGL3 recordable config")
+        EGL14.eglChooseConfig(eglDisplay, es3Attribs, 0, configs, 0, 1, numConfigs, 0)
+
+        if (configs[0] == null) {
+            val es2FallbackAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
+            EGL14.eglChooseConfig(eglDisplay, es2FallbackAttribs, 0, configs, 0, 1, numConfigs, 0)
+        }
+
+        eglConfig = configs[0] ?: error("Unable to select recordable EGL config")
 
         val contextAttribs = intArrayOf(
             EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
@@ -291,6 +326,62 @@ class LunaGlVideoRenderer {
         return shader
     }
 
+    /**
+     * Computes exact MVP transform for the Portrait viewfinder:
+     * 1. Rotates landscape camera OES buffer clockwise by sensorOrientationDeg (90 rear, 270 front) -> upright!
+     * 2. Applies center-crop scale so camera aspect (4:3 or 16:9) fills the 20:9 display with ZERO stretching.
+     * 3. Mirrors horizontally in screen space for natural front-camera selfie preview.
+     */
+    private fun buildPreviewMvpMatrix(outMvp: FloatArray) {
+        val rot = ((sensorOrientationDeg % 360) + 360) % 360
+        val rotated90or270 = (rot == 90 || rot == 270)
+
+        val uprightW = if (rotated90or270) streamBufferHeight.toFloat() else streamBufferWidth.toFloat()
+        val uprightH = if (rotated90or270) streamBufferWidth.toFloat() else streamBufferHeight.toFloat()
+        val imageAspect = (uprightW / uprightH).coerceAtLeast(0.1f)
+        val viewAspect = (previewWidth.toFloat() / previewHeight.toFloat()).coerceAtLeast(0.1f)
+
+        var scaleX = 1f
+        var scaleY = 1f
+        if (imageAspect > viewAspect) {
+            // Camera image is wider than screen -> expand horizontally for crisp center-crop
+            scaleX = imageAspect / viewAspect
+        } else {
+            // Camera image is taller than screen -> expand vertically
+            scaleY = viewAspect / imageAspect
+        }
+
+        Matrix.setIdentityM(outMvp, 0)
+        if (isFrontMirrored) {
+            Matrix.scaleM(outMvp, 0, -scaleX, scaleY, 1f)
+        } else {
+            Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
+        }
+        // Negative angle in OpenGL Z-axis = clockwise rotation (90 deg sensor -> upright portrait)
+        Matrix.rotateM(outMvp, 0, -rot.toFloat(), 0f, 0f, 1f)
+    }
+
+    /**
+     * Computes exact MVP transform for the MediaRecorder hardware encoder surface:
+     * Keeps landscape camera buffer orientation (0 deg) so MP4 orientationHint rotates it cleanly,
+     * while preserving exact aspect ratio if buffer and encoder sizes ever differ slightly.
+     */
+    private fun buildRecorderMvpMatrix(outMvp: FloatArray) {
+        val bufAspect = (streamBufferWidth.toFloat() / streamBufferHeight.toFloat()).coerceAtLeast(0.1f)
+        val recAspect = (recorderWidth.toFloat() / recorderHeight.toFloat()).coerceAtLeast(0.1f)
+
+        var scaleX = 1f
+        var scaleY = 1f
+        if (bufAspect > recAspect) {
+            scaleX = bufAspect / recAspect
+        } else {
+            scaleY = recAspect / bufAspect
+        }
+
+        Matrix.setIdentityM(outMvp, 0)
+        Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
+    }
+
     private fun renderFrame() {
         val st = cameraSurfaceTexture ?: return
         if (eglDisplay == EGL14.EGL_NO_DISPLAY || previewEglSurface == EGL14.EGL_NO_SURFACE) return
@@ -300,16 +391,15 @@ class LunaGlVideoRenderer {
         st.getTransformMatrix(texMatrix)
         val timestampNs = st.timestamp
 
-        Matrix.setIdentityM(previewMvp, 0)
-        if (isFrontMirrored) {
-            Matrix.scaleM(previewMvp, 0, -1f, 1f, 1f)
-        }
+        // 1. On-screen Portrait Preview
+        buildPreviewMvpMatrix(previewMvp)
         drawQuad(previewWidth, previewHeight, previewMvp)
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
+        // 2. Real-time Insta360 Luna Ultra GPU-Graded Video Recording Surface
         if (isRecordingActive && recorderEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(eglDisplay, recorderEglSurface, recorderEglSurface, eglContext)
-            Matrix.setIdentityM(recorderMvp, 0)
+            buildRecorderMvpMatrix(recorderMvp)
             drawQuad(recorderWidth, recorderHeight, recorderMvp)
             EGLExt.eglPresentationTimeANDROID(eglDisplay, recorderEglSurface, timestampNs)
             EGL14.eglSwapBuffers(eglDisplay, recorderEglSurface)

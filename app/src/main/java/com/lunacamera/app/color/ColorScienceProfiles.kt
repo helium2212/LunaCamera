@@ -25,8 +25,12 @@ data class ShaderColorParams(
 
 object ColorScienceProfiles {
 
-    fun forPhotoPreview(style: PhotoColorStyle, deviceWarmthBias: Float): ShaderColorParams {
-        return when (style) {
+    fun forPhotoPreview(
+        style: PhotoColorStyle,
+        deviceWarmthBias: Float,
+        manualWbWarmthOffset: Float = 0f
+    ): ShaderColorParams {
+        val base = when (style) {
             PhotoColorStyle.CANON_STANDARD -> ShaderColorParams(
                 modeId = 0,
                 warmth = 0.045f * deviceWarmthBias,
@@ -58,10 +62,15 @@ object ColorScienceProfiles {
                 sharpenAmount = 0.10f
             )
         }
+        return base.copy(warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f))
     }
 
-    fun forVideo(style: VideoColorStyle, deviceShadowLift: Float): ShaderColorParams {
-        return when (style) {
+    fun forVideo(
+        style: VideoColorStyle,
+        deviceShadowLift: Float,
+        manualWbWarmthOffset: Float = 0f
+    ): ShaderColorParams {
+        val base = when (style) {
             VideoColorStyle.INSTA360_LUNA_ULTRA_LEICA -> ShaderColorParams(
                 modeId = 1,
                 warmth = 0.015f,
@@ -93,5 +102,6 @@ object ColorScienceProfiles {
                 sharpenAmount = 0.05f
             )
         }
+        return base.copy(warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f))
     }
 }

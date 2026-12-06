@@ -8,12 +8,6 @@ enum class SupportedHardwareTier {
     GENERIC_ANDROID
 }
 
-/**
- * Deep hardware optimization profile tailored for:
- * - Google Pixel 7a (lynx / Tensor G2 / IMX787 64MP + IMX712 13MP Ultra-Wide + IMX712 13MP Front)
- * - vivo iQOO Z10x 5G China Version with OriginOS 5 (V2445A / MediaTek Dimensity 7300 / 50MP + 2MP Depth, NO Ultra-Wide)
- * - Generic Android fallback using runtime Camera2 probing
- */
 data class DeviceProfile(
     val tier: SupportedHardwareTier,
     val displayName: String,
@@ -42,19 +36,17 @@ data class DeviceProfile(
 ) {
     companion object {
         fun detect(): DeviceProfile {
-            val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
-            val brand = Build.BRAND.orEmpty().lowercase()
-            val model = Build.MODEL.orEmpty().lowercase()
-            val device = Build.DEVICE.orEmpty().lowercase()
-            val product = Build.PRODUCT.orEmpty().lowercase()
-            val hardware = Build.HARDWARE.orEmpty().lowercase()
+            val manufacturer = (Build.MANUFACTURER ?: "").lowercase()
+            val brand = (Build.BRAND ?: "").lowercase()
+            val model = (Build.MODEL ?: "").lowercase()
+            val device = (Build.DEVICE ?: "").lowercase()
+            val product = (Build.PRODUCT ?: "").lowercase()
+            val hardware = (Build.HARDWARE ?: "").lowercase()
 
-            // Google Pixel 7a detection (codename: lynx)
             val isPixel7a = device == "lynx" ||
                 product.contains("lynx") ||
                 model.contains("pixel 7a")
 
-            // vivo iQOO Z10x 5G China ver (V2445A / PD2445 / iQOO Z10x / OriginOS 5 / Dimensity 7300)
             val isIqooZ10x = model.contains("v2445") ||
                 model.contains("z10x") ||
                 device.contains("pd2445") ||
@@ -119,8 +111,8 @@ data class DeviceProfile(
 
                 else -> DeviceProfile(
                     tier = SupportedHardwareTier.GENERIC_ANDROID,
-                    displayName = "${Build.MANUFACTURER} ${Build.MODEL}",
-                    socName = Build.HARDWARE,
+                    displayName = "${Build.MANUFACTURER ?: "Android"} ${Build.MODEL ?: ""}".trim(),
+                    socName = Build.HARDWARE ?: "Unknown",
                     mainSensorName = "Camera2 Adaptive Sensor",
                     maxFullResMegapixels = 50,
                     standardPhotoMegapixels = 12,

@@ -19,6 +19,7 @@ data class ResolvedCameraTopology(
     val frontCameraId: String?,
     val effectiveHasUltraWide: Boolean,
     val mainFullResSize: Size,
+    val mainStandardLargestSize: Size,
     val mainFullResUsesMaxPixelMode: Boolean,
     val mainStandard12MpSize: Size,
     val ultraWideMaxSize: Size?,
@@ -37,7 +38,7 @@ data class ResolvedCameraTopology(
 object CameraDeviceResolver {
 
     fun resolve(cameraManager: CameraManager, profile: DeviceProfile): ResolvedCameraTopology {
-        val ids = cameraManager.cameraIdList
+        val ids = runCatching { cameraManager.cameraIdList }.getOrDefault(emptyArray())
         var frontId: String? = null
         var bestUltraWideId: String? = null
         var bestUltraWideFov = 0.0
@@ -57,16 +58,18 @@ object CameraDeviceResolver {
         val mainBackId = backCandidates.firstOrNull { it.first == "0" }?.first
             ?: backCandidates.maxByOrNull { (_, c) ->
                 val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                val largest = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height }
-                (largest?.width ?: 0) * (largest?.height ?: 0)
+                val sizes = map?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+                val largest = sizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                (largest?.width?.toLong() ?: 0L) * (largest?.height?.toLong() ?: 0L)
             }?.first
-            ?: ids.first()
+            ?: ids.firstOrNull()
+            ?: "0"
 
-        val mainChars = cameraManager.getCameraCharacteristics(mainBackId)
-        val mainBackFov = computeHorizontalFovDegrees(mainChars) ?: 78.0
+        val mainChars = runCatching { cameraManager.getCameraCharacteristics(mainBackId) }.getOrNull()
+        val mainBackFov = mainChars?.let { computeHorizontalFovDegrees(it) } ?: 78.0
 
         var minZoomRatio = 1.0f
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (mainChars != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val zoomRange = mainChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             if (zoomRange != null) {
                 minZoomRatio = zoomRange.lower
@@ -93,26 +96,35 @@ object CameraDeviceResolver {
             bestUltraWideId != null || supportsLogicalUltraWide
         }
 
-        val (fullResSize, usesMaxPixelMode) = findMaxUncroppedJpegSize(mainChars)
-        val standard12MpSize = findNearest12MpJpegSize(mainChars)
-        val uwSize = bestUltraWideId?.let {
-            findMaxUncroppedJpegSize(cameraManager.getCameraCharacteristics(it)).first
+        val fullResInfo = mainChars?.let { findMaxUncroppedJpegSize(it) }
+            ?: Triple(Size(4000, 3000), Size(4000, 3000), false)
+        val standard12MpSize = mainChars?.let { findNearest12MpJpegSize(it) } ?: Size(4000, 3000)
+        val uwSize = bestUltraWideId?.let { id ->
+            runCatching {
+                findMaxUncroppedJpegSize(cameraManager.getCameraCharacteristics(id)).second
+            }.getOrNull()
         } ?: if (supportsLogicalUltraWide) standard12MpSize else null
 
-        val frontSize = frontId?.let {
-            findMaxUncroppedJpegSize(cameraManager.getCameraCharacteristics(it)).first
+        val frontSize = frontId?.let { id ->
+            runCatching {
+                findMaxUncroppedJpegSize(cameraManager.getCameraCharacteristics(id)).second
+            }.getOrNull()
         }
 
-        val (supports4k30, supports4k60, supports1080p60) = probeVideoCapabilities(mainChars, profile)
+        val (supports4k30, supports4k60, supports1080p60) = if (mainChars != null) {
+            probeVideoCapabilities(mainChars, profile)
+        } else {
+            Triple(true, profile.supports4k60Hardware, profile.supports1080p60Hardware)
+        }
 
-        val isoRange = mainChars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val isoRange = mainChars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             ?: Range(50, 3200)
-        val expRange = mainChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val expRange = mainChars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             ?: Range(100_000L, 4_000_000_000L)
-        val minFocus = mainChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
-        val evRange = mainChars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
-        val evStep = mainChars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.25f
-        val focalLen = mainChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
+        val minFocus = mainChars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
+        val evRange = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
+        val evStep = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.25f
+        val focalLen = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
 
         return ResolvedCameraTopology(
             mainBackCameraId = mainBackId,
@@ -121,8 +133,9 @@ object CameraDeviceResolver {
             ultraWideMinZoomRatio = if (effectiveHasUltraWide) minZoomRatio.coerceAtMost(profile.ultraWideZoomRatio) else 1.0f,
             frontCameraId = frontId,
             effectiveHasUltraWide = effectiveHasUltraWide,
-            mainFullResSize = fullResSize,
-            mainFullResUsesMaxPixelMode = usesMaxPixelMode,
+            mainFullResSize = fullResInfo.first,
+            mainStandardLargestSize = fullResInfo.second,
+            mainFullResUsesMaxPixelMode = fullResInfo.third,
             mainStandard12MpSize = standard12MpSize,
             ultraWideMaxSize = uwSize,
             frontMaxSize = frontSize,
@@ -146,7 +159,8 @@ object CameraDeviceResolver {
             return true
         }
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return true
-        val largest = map.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height } ?: return true
+        val sizes = map.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+        val largest = sizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: return true
         val megapixels = (largest.width.toLong() * largest.height.toLong()) / 1_000_000.0
         return megapixels < 5.0
     }
@@ -156,39 +170,42 @@ object CameraDeviceResolver {
         val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: return null
         val focal = focalLengths.firstOrNull() ?: return null
         if (focal <= 0f || sensorSize.width <= 0f) return null
-        return Math.toDegrees(2.0 * atan((sensorSize.width / (2.0 * focal))))
+        return Math.toDegrees(2.0 * atan((sensorSize.width / (2.0 * focal)).toDouble()))
     }
 
-    fun findMaxUncroppedJpegSize(chars: CameraCharacteristics): Pair<Size, Boolean> {
+    /**
+     * Returns Triple(bestMaxUncroppedSize, standardLargestUncroppedSize, usesApi31MaxPixelMode)
+     */
+    fun findMaxUncroppedJpegSize(chars: CameraCharacteristics): Triple<Size, Size, Boolean> {
         val stdMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val stdLargest = stdMap?.getOutputSizes(ImageFormat.JPEG)
-            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        val stdSizes = stdMap?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+        val stdLargest = stdSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: Size(4000, 3000)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val maxMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
-            val maxResLargest = maxMap?.getOutputSizes(ImageFormat.JPEG)
-                ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val maxSizes = maxMap?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+            val maxResLargest = maxSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             if (maxResLargest != null &&
                 maxResLargest.width.toLong() * maxResLargest.height.toLong() >
                 stdLargest.width.toLong() * stdLargest.height.toLong()
             ) {
-                return maxResLargest to true
+                return Triple(maxResLargest, stdLargest, true)
             }
         }
-        return stdLargest to false
+        return Triple(stdLargest, stdLargest, false)
     }
 
     fun findNearest12MpJpegSize(chars: CameraCharacteristics): Size {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val sizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+        val sizes = map?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
         if (sizes.isEmpty()) return Size(4000, 3000)
 
         val fourThreeSizes = sizes.filter {
             val ratio = it.width.toFloat() / it.height.toFloat()
             abs(ratio - (4f / 3f)) < 0.08f
         }
-        val pool = if (fourThreeSizes.isNotEmpty()) fourThreeSizes else sizes
+        val pool = if (fourThreeSizes.isNotEmpty()) fourThreeSizes else sizes.toList()
         val targetPixels = 12_000_000L
         return pool.minByOrNull { abs(it.width.toLong() * it.height.toLong() - targetPixels) }
             ?: Size(4000, 3000)
@@ -201,14 +218,14 @@ object CameraDeviceResolver {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: return Triple(true, profile.supports4k60Hardware, profile.supports1080p60Hardware)
 
-        val videoSizes = map.getOutputSizes(MediaRecorder::class.java).orEmpty()
+        val videoSizes = map.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
         val has4k = videoSizes.any { it.width >= 3840 && it.height >= 2160 }
         val has1080p = videoSizes.any { it.width >= 1920 && it.height >= 1080 }
 
         var hw4k60 = false
         var hw1080p60 = false
 
-        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
         val has60FpsAe = fpsRanges.any { it.upper >= 60 }
 
         if (has4k && has60FpsAe) {

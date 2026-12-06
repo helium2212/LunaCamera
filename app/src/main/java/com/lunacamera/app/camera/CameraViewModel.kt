@@ -1,6 +1,7 @@
 package com.lunacamera.app.camera
 
 import android.app.Application
+import android.content.Context
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -17,8 +18,9 @@ import kotlinx.coroutines.launch
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val appContext: Context = application.applicationContext
     private val profile = DeviceProfile.detect()
-    private val engine = LunaCameraEngine(application.applicationContext, profile)
+    private val engine = LunaCameraEngine(appContext, profile)
 
     private val _uiState = MutableStateFlow(buildInitialUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -41,7 +43,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         viewModelScope.launch {
-            val latest = MediaSaver.queryLatestMediaUri(getApplication())
+            val latest = MediaSaver.queryLatestMediaUri(appContext)
             _uiState.update { it.copy(lastCapturedUri = latest) }
         }
     }
@@ -51,7 +53,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val modes = buildList {
             add(CaptureMode.PHOTO_12MP)
             add(CaptureMode.FULL_RES_UNCROPPED)
-            // Strictly omit Ultra-Wide on iQOO Z10x 5G and devices without a real ultrawide camera!
             if (topo.effectiveHasUltraWide) {
                 add(CaptureMode.ULTRAWIDE)
             }
@@ -67,9 +68,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (topo.supports4k60) add(VideoQuality.UHD_4K_60)
         }
 
-        val defaultQuality = when {
-            qualities.contains(VideoQuality.UHD_4K_30) -> VideoQuality.UHD_4K_30
-            else -> VideoQuality.FHD_30
+        val defaultQuality = if (qualities.contains(VideoQuality.UHD_4K_30)) {
+            VideoQuality.UHD_4K_30
+        } else {
+            VideoQuality.FHD_30
         }
 
         return CameraUiState(

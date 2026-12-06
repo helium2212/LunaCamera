@@ -6,9 +6,10 @@ import android.view.SurfaceView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +50,7 @@ import com.lunacamera.app.ui.components.LumiaSettingsSheet
 import com.lunacamera.app.ui.components.LumiaTopControlBar
 import com.lunacamera.app.ui.components.LumiaViewfinderOverlay
 import com.lunacamera.app.ui.theme.LumiaColors
+import kotlin.math.abs
 
 @Composable
 fun CameraScreen(
@@ -147,18 +149,24 @@ fun CameraScreen(
                 onApertureChange = viewModel::setBokehAperture
             )
 
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Tappable & draggable Lumia Pro Fan Handle
+            Box(
+                modifier = Modifier
+                    .clickable { viewModel.setAllDialsExpanded(!uiState.allDialsExpanded) }
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = if (uiState.allDialsExpanded) "▼ CHẠM HOẶC KÉO XUỐNG ĐỂ THU GỌN VÒNG PRO" else "▲ KÉO NÚT CHỤP LÊN (HOẶC CHẠM ĐÂY) MỞ 5 VÒNG PRO",
+                    color = if (uiState.allDialsExpanded) LumiaColors.LumiaCyan else LumiaColors.MutedText.copy(alpha = 0.88f),
+                    fontSize = 9.sp,
+                    letterSpacing = 0.9.sp,
+                    fontWeight = FontWeight.Light
+                )
+            }
+
             Spacer(modifier = Modifier.height(6.dp))
-
-            // Hint for Lumia signature gesture: drag shutter upward to fan out all 5 concentric dials
-            Text(
-                text = if (uiState.allDialsExpanded) "KÉO XUỐNG ĐỂ THU GỌN VÒNG PRO" else "▲ KÉO NÚT CHỤP LÊN ĐỂ MỞ 5 VÒNG LUMIA PRO",
-                color = LumiaColors.MutedText.copy(alpha = 0.85f),
-                fontSize = 9.sp,
-                letterSpacing = 1.sp,
-                fontWeight = FontWeight.Light
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -195,7 +203,7 @@ fun CameraScreen(
                     )
                 }
 
-                // Signature Lumia Camera 8.1 Shutter Button (Tap to Capture / Drag Up to Open Pro Dials)
+                // Unified Conflict-Free Lumia Shutter Button (Tap -> Capture, Drag Up -> 5 Pro Dials, Drag Down -> Close)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -207,15 +215,37 @@ fun CameraScreen(
                             shape = CircleShape
                         )
                         .pointerInput(uiState.allDialsExpanded) {
-                            detectVerticalDragGestures { _, dragAmount ->
-                                if (dragAmount < -18f && !uiState.allDialsExpanded) {
-                                    viewModel.setAllDialsExpanded(true)
-                                } else if (dragAmount > 18f && uiState.allDialsExpanded) {
-                                    viewModel.setAllDialsExpanded(false)
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val startY = down.position.y
+                                var dragTriggered = false
+                                var maxDeltaY = 0f
+
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        if (!dragTriggered && abs(maxDeltaY) < 28f) {
+                                            viewModel.onShutterPressed()
+                                        }
+                                        break
+                                    }
+                                    val deltaY = change.position.y - startY
+                                    if (abs(deltaY) > abs(maxDeltaY)) {
+                                        maxDeltaY = deltaY
+                                    }
+                                    if (!dragTriggered && deltaY < -36f) {
+                                        dragTriggered = true
+                                        viewModel.setAllDialsExpanded(true)
+                                        change.consume()
+                                    } else if (!dragTriggered && deltaY > 36f && uiState.allDialsExpanded) {
+                                        dragTriggered = true
+                                        viewModel.setAllDialsExpanded(false)
+                                        change.consume()
+                                    }
                                 }
                             }
                         }
-                        .clickable { viewModel.onShutterPressed() }
                 ) {
                     if (uiState.isCapturing) {
                         CircularProgressIndicator(
