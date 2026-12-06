@@ -135,9 +135,9 @@ fun PixelQuickSettingsSheet(
                     }
                 }
 
-                // Canon Photo Color Styles
+                // 7 Photo Color Filters: Off (Native) + 3 Canon + 3 Sony Alpha
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Màu ảnh Canon (DIGIC X)", color = PixelColors.MutedText, fontSize = 11.5.sp)
+                    Text("Bộ lọc màu ảnh (Gốc • Canon • Sony)", color = PixelColors.MutedText, fontSize = 11.5.sp)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
@@ -145,10 +145,17 @@ fun PixelQuickSettingsSheet(
                             .horizontalScroll(rememberScrollState())
                     ) {
                         PhotoColorStyle.entries.forEach { style ->
+                            val chipAccent = when (style) {
+                                PhotoColorStyle.SENSOR_NATIVE -> PixelColors.PixelBlue
+                                PhotoColorStyle.SONY_CREATIVE_ST,
+                                PhotoColorStyle.SONY_CREATIVE_FL,
+                                PhotoColorStyle.SONY_S_CINETONE -> PixelColors.PixelAmber
+                                else -> PixelColors.CanonRed
+                            }
                             QuickChip(
                                 label = style.badge,
                                 selected = uiState.settings.photoColorStyle == style,
-                                accent = PixelColors.CanonRed,
+                                accent = chipAccent,
                                 onClick = { onSelectPhotoColor(style) }
                             )
                         }

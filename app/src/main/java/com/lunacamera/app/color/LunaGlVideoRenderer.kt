@@ -103,7 +103,7 @@ class LunaGlVideoRenderer {
     private var hasValidHistory: Boolean = false
     private var temporal3dnrReady: Boolean = false
     private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
-    private val lutTextureIds = IntArray(5)
+    private val lutTextureIds = IntArray(9)
 
     private val texMatrix = FloatArray(16)
     private val previewMvp = FloatArray(16)
@@ -1048,10 +1048,12 @@ void main() {
     float finalLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
     col = clamp(mix(vec3(finalLuma), col, uSaturation), 0.0, 1.0);
 
-    // Hardware trilinear 17x17x17 3D LUT polish (TDD Section 8.2)
-    vec3 lutCoord = (col * 16.0 + 0.5) / 17.0;
-    vec3 lutCol = texture(sLut3D, lutCoord).rgb;
-    col = mix(col, lutCol, 0.55);
+    // Hardware trilinear 17x17x17 3D LUT polish (bypassed in uMode == 5 Sensor Native!)
+    if (uMode != 5) {
+        vec3 lutCoord = (col * 16.0 + 0.5) / 17.0;
+        vec3 lutCol = texture(sLut3D, lutCoord).rgb;
+        col = mix(col, lutCol, 0.55);
+    }
     fragColor = vec4(col, 1.0);
 }
 """

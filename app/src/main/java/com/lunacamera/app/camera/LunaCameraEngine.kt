@@ -32,6 +32,7 @@ import com.lunacamera.app.color.PhotoColorStyle
 import com.lunacamera.app.color.RawBayerFrame
 import com.lunacamera.app.color.RawMetadata
 import com.lunacamera.app.color.RawNightSightProcessor
+import com.lunacamera.app.color.SmartAwbEngine
 import com.lunacamera.app.color.YuvSensorConverter
 import com.lunacamera.app.color.YuvSensorFrame
 import com.lunacamera.app.hardware.CameraDeviceResolver
@@ -326,11 +327,7 @@ class LunaCameraEngine(
                 }
             )
         } else {
-            val effectiveStyle = if (currentMode == CaptureMode.PORTRAIT) {
-                PhotoColorStyle.CANON_PORTRAIT
-            } else {
-                currentSettings.photoColorStyle
-            }
+            val effectiveStyle = currentSettings.photoColorStyle
             ColorScienceProfiles.forPhotoPreview(
                 style = effectiveStyle,
                 deviceWarmthBias = sensorTune.canonWarmthBias,
@@ -1072,6 +1069,9 @@ class LunaCameraEngine(
                 }
             }
             applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
+            if (currentManual.whiteBalance == WhiteBalanceOption.AUTO) {
+                captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }
 
             val isNonOisDevice = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
             val shake = gyroStabilizer.shakeMagnitudeRadPerSec
@@ -1361,11 +1361,7 @@ class LunaCameraEngine(
 
         processingScope.launch {
             try {
-                val effectiveStyle = if (mode == CaptureMode.PORTRAIT) {
-                    PhotoColorStyle.CANON_PORTRAIT
-                } else {
-                    settings.photoColorStyle
-                }
+                val effectiveStyle = settings.photoColorStyle
                 val bokehStrength = ((5.6f - bokehAperture) / (5.6f - 1.4f)).coerceIn(0.15f, 1.0f)
                 val hdrStrength = when (hdrMode) {
                     HdrMode.ON -> 0.72f
@@ -1467,11 +1463,7 @@ class LunaCameraEngine(
         processingScope.launch {
             try {
                 val bokehStrength = ((6.0f - aperture) / 4.6f).coerceIn(0.28f, 0.95f)
-                val effectiveStyle = if (mode == CaptureMode.PORTRAIT) {
-                    PhotoColorStyle.CANON_PORTRAIT
-                } else {
-                    settings.photoColorStyle
-                }
+                val effectiveStyle = settings.photoColorStyle
 
                 val hdrStrength = when (hdrMode) {
                     HdrMode.ON -> 0.85f

@@ -1,9 +1,13 @@
 package com.lunacamera.app.color
 
 enum class PhotoColorStyle(val label: String, val badge: String) {
-    CANON_STANDARD("Canon Standard (EOS R)", "CANON COLOR"),
+    SENSOR_NATIVE("Tắt bộ lọc (Màu gốc cảm biến)", "MÀU GỐC"),
+    CANON_STANDARD("Canon Standard (EOS R)", "CANON STD"),
     CANON_PORTRAIT("Canon Portrait Skin", "CANON PORTRAIT"),
-    CANON_FAITHFUL("Canon Faithful Neutral", "CANON FAITHFUL")
+    CANON_FAITHFUL("Canon Faithful Neutral", "CANON NEUTRAL"),
+    SONY_CREATIVE_ST("Sony Creative Look ST (Alpha)", "SONY ST"),
+    SONY_CREATIVE_FL("Sony Creative Look FL (Film)", "SONY FL"),
+    SONY_S_CINETONE("Sony S-Cinetone (Cinema)", "S-CINETONE")
 }
 
 enum class VideoColorStyle(val label: String, val badge: String) {
@@ -15,7 +19,7 @@ enum class VideoColorStyle(val label: String, val badge: String) {
 }
 
 data class ShaderColorParams(
-    val modeId: Int, // 0=Canon, 1=Leica Vivid/Natural, 2=PureVideo/Stage, 3=I-Log, 4=Leica Chrome
+    val modeId: Int, // 0=Canon, 1=Leica Vivid/Natural, 2=PureVideo/Stage, 3=I-Log, 4=Leica Chrome, 5=Sensor Native(Off), 6=Sony ST, 7=Sony FL, 8=Sony S-Cinetone
     val warmth: Float,
     val tintMagenta: Float,
     val contrast: Float,
@@ -37,11 +41,25 @@ object ColorScienceProfiles {
         hdrActive: Boolean = false,
         shadowSliderOffset: Float = 0f
     ): ShaderColorParams {
+        if (style == PhotoColorStyle.SENSOR_NATIVE) {
+            return ShaderColorParams(
+                modeId = 5,
+                warmth = manualWbWarmthOffset.coerceIn(-0.18f, 0.22f),
+                tintMagenta = 0.0f,
+                contrast = 1.00f,
+                saturation = 1.00f,
+                shadowLift = shadowSliderOffset.coerceIn(-0.18f, 0.30f),
+                highlightRollOff = 0.0f,
+                sharpenAmount = 0.05f
+            )
+        }
+
         val base = when (style) {
+            PhotoColorStyle.SENSOR_NATIVE -> ShaderColorParams(5, 0f, 0f, 1.0f, 1.0f, 0f, 0f, 0.05f)
             PhotoColorStyle.CANON_STANDARD -> ShaderColorParams(
                 modeId = 0,
-                warmth = 0.045f * deviceWarmthBias,
-                tintMagenta = 0.018f,
+                warmth = 0.042f * deviceWarmthBias,
+                tintMagenta = 0.016f,
                 contrast = 1.07f,
                 saturation = 1.08f,
                 shadowLift = 0.04f,
@@ -50,8 +68,8 @@ object ColorScienceProfiles {
             )
             PhotoColorStyle.CANON_PORTRAIT -> ShaderColorParams(
                 modeId = 0,
-                warmth = 0.062f * deviceWarmthBias,
-                tintMagenta = 0.028f,
+                warmth = 0.058f * deviceWarmthBias,
+                tintMagenta = 0.025f,
                 contrast = 1.03f,
                 saturation = 1.05f,
                 shadowLift = 0.07f,
@@ -60,13 +78,43 @@ object ColorScienceProfiles {
             )
             PhotoColorStyle.CANON_FAITHFUL -> ShaderColorParams(
                 modeId = 0,
-                warmth = 0.020f * deviceWarmthBias,
-                tintMagenta = 0.008f,
+                warmth = 0.018f * deviceWarmthBias,
+                tintMagenta = 0.006f,
                 contrast = 1.01f,
                 saturation = 1.01f,
                 shadowLift = 0.05f,
                 highlightRollOff = 0.12f,
                 sharpenAmount = 0.10f
+            )
+            PhotoColorStyle.SONY_CREATIVE_ST -> ShaderColorParams(
+                modeId = 6,
+                warmth = 0.004f,
+                tintMagenta = -0.004f,
+                contrast = 1.09f,
+                saturation = 1.06f,
+                shadowLift = 0.03f,
+                highlightRollOff = 0.16f,
+                sharpenAmount = 0.22f
+            )
+            PhotoColorStyle.SONY_CREATIVE_FL -> ShaderColorParams(
+                modeId = 7,
+                warmth = 0.014f,
+                tintMagenta = -0.008f,
+                contrast = 1.15f,
+                saturation = 0.94f,
+                shadowLift = 0.02f,
+                highlightRollOff = 0.22f,
+                sharpenAmount = 0.18f
+            )
+            PhotoColorStyle.SONY_S_CINETONE -> ShaderColorParams(
+                modeId = 8,
+                warmth = 0.024f,
+                tintMagenta = 0.010f,
+                contrast = 1.02f,
+                saturation = 0.98f,
+                shadowLift = 0.08f,
+                highlightRollOff = 0.28f,
+                sharpenAmount = 0.12f
             )
         }
         val hdrShadowBoost = if (hdrActive) 0.14f else 0f
@@ -151,7 +199,6 @@ object ColorScienceProfiles {
             )
         }
 
-        // Stage Mode protects blown-out concert spotlights & lifts dark crowd gently
         val stageHighlightBoost = if (stageModeActive) 0.18f else 0f
         val hdrShadowBoost = if (hdrActive && effectiveStyle != VideoColorStyle.INSTA360_LUNA_ILOG) 0.08f else 0f
         val hdrHighlightBoost = if (hdrActive && effectiveStyle != VideoColorStyle.INSTA360_LUNA_ILOG) 0.12f else 0f

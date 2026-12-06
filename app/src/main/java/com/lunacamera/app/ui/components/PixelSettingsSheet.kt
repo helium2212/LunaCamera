@@ -139,12 +139,19 @@ fun PixelSettingsSheet(
 
             Spacer(modifier = Modifier.height(18.dp))
 
-            SectionLabel("MÀU ẢNH CHỤP (CANON COLOR SCIENCE)")
+            SectionLabel("BỘ LỌC MÀU ẢNH (7 TÙY CHỌN: GỐC • CANON • SONY)")
             PhotoColorStyle.entries.forEach { style ->
+                val rowAccent = when (style) {
+                    PhotoColorStyle.SENSOR_NATIVE -> PixelColors.PixelBlue
+                    PhotoColorStyle.SONY_CREATIVE_ST,
+                    PhotoColorStyle.SONY_CREATIVE_FL,
+                    PhotoColorStyle.SONY_S_CINETONE -> PixelColors.PixelAmber
+                    else -> PixelColors.CanonRed
+                }
                 PixelSelectableRow(
                     title = style.label,
                     selected = settings.photoColorStyle == style,
-                    accent = PixelColors.CanonRed,
+                    accent = rowAccent,
                     onClick = { onSelectPhotoColor(style) }
                 )
             }

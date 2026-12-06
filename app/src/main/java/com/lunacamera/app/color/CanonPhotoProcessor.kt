@@ -168,24 +168,26 @@ object CanonPhotoProcessor {
             }
 
             // Stage 3: Hybrid Gray-Edge + White-Patch Smart AWB + Canon Color Matrix
-            val awbGains = if (options.isAutoWb) {
-                SmartAwbEngine.estimateRefinementGains(
-                    bitmap = bitmap,
-                    isPortraitMode = options.applyPortraitEnhancement,
-                    isIqooMediaTek = options.isIqooMediaTek
-                )
-            } else {
-                AwbGains(1.0f, 1.0f, 1.0f)
-            }
-            applyNativeCanonMatrixInPlace(
+            if (options.style != PhotoColorStyle.SENSOR_NATIVE) {
+                val awbGains = if (options.isAutoWb) {
+                    SmartAwbEngine.estimateRefinementGains(
+                        bitmap = bitmap,
+                        isPortraitMode = options.applyPortraitEnhancement,
+                        isIqooMediaTek = options.isIqooMediaTek
+                    )
+                } else {
+                    AwbGains(1.0f, 1.0f, 1.0f)
+                }
+                applyNativeCanonMatrixInPlace(
                 bitmap = bitmap,
                 style = options.style,
                 warmthBias = options.deviceWarmthBias,
                 wbOffset = options.manualWbWarmthOffset,
                 awbGains = awbGains,
-                greenTrim = options.sensorGreenTrim,
-                portraitBoost = options.applyPortraitEnhancement
-            )
+                    greenTrim = options.sensorGreenTrim,
+                    portraitBoost = options.applyPortraitEnhancement
+                )
+            }
 
             // Stage 4: v23.0 Deep AI Scene Optimizer + Zero-Halo Edge-Gated Clarity + HDR + Canon Filmic LUT + CAS
             val aiScene = GoogleAiSceneOptimizer.analyze(
@@ -320,24 +322,26 @@ object CanonPhotoProcessor {
             }
 
             // Stage 3: Smart AWB + Native Canon Color Matrix
-            val awbGains = if (options.isAutoWb) {
-                SmartAwbEngine.estimateRefinementGains(
-                    bitmap = bitmap,
-                    isPortraitMode = options.applyPortraitEnhancement,
-                    isIqooMediaTek = options.isIqooMediaTek
-                )
-            } else {
-                AwbGains(1.0f, 1.0f, 1.0f)
-            }
-            applyNativeCanonMatrixInPlace(
+            if (options.style != PhotoColorStyle.SENSOR_NATIVE) {
+                val awbGains = if (options.isAutoWb) {
+                    SmartAwbEngine.estimateRefinementGains(
+                        bitmap = bitmap,
+                        isPortraitMode = options.applyPortraitEnhancement,
+                        isIqooMediaTek = options.isIqooMediaTek
+                    )
+                } else {
+                    AwbGains(1.0f, 1.0f, 1.0f)
+                }
+                applyNativeCanonMatrixInPlace(
                 bitmap = bitmap,
                 style = options.style,
                 warmthBias = options.deviceWarmthBias,
                 wbOffset = options.manualWbWarmthOffset,
                 awbGains = awbGains,
-                greenTrim = options.sensorGreenTrim,
-                portraitBoost = options.applyPortraitEnhancement
-            )
+                    greenTrim = options.sensorGreenTrim,
+                    portraitBoost = options.applyPortraitEnhancement
+                )
+            }
 
             // Stage 4: Crystal Clarity + Balanced Night Tone Mapping + CAS Sharpening
             val effHdr = if (options.enableSmartHdr) {
@@ -442,25 +446,27 @@ object CanonPhotoProcessor {
         }
 
         // Stage 3: v14.0 Hybrid Gray-Edge + White-Patch Smart AWB fused into Native Skia Canon Color Matrix
-        val awbGains = if (options.isAutoWb) {
-            SmartAwbEngine.estimateRefinementGains(
-                bitmap = bitmap,
-                isPortraitMode = options.applyPortraitEnhancement,
-                isIqooMediaTek = options.isIqooMediaTek
-            )
-        } else {
-            AwbGains(1.0f, 1.0f, 1.0f)
-        }
+        if (options.style != PhotoColorStyle.SENSOR_NATIVE) {
+            val awbGains = if (options.isAutoWb) {
+                SmartAwbEngine.estimateRefinementGains(
+                    bitmap = bitmap,
+                    isPortraitMode = options.applyPortraitEnhancement,
+                    isIqooMediaTek = options.isIqooMediaTek
+                )
+            } else {
+                AwbGains(1.0f, 1.0f, 1.0f)
+            }
 
-        applyNativeCanonMatrixInPlace(
+            applyNativeCanonMatrixInPlace(
             bitmap = bitmap,
             style = options.style,
             warmthBias = options.deviceWarmthBias,
             wbOffset = options.manualWbWarmthOffset,
             awbGains = awbGains,
-            greenTrim = options.sensorGreenTrim,
-            portraitBoost = options.applyPortraitEnhancement
-        )
+                greenTrim = options.sensorGreenTrim,
+                portraitBoost = options.applyPortraitEnhancement
+            )
+        }
 
         // Stage 4: v14.0 Adaptive Dynamic-Range HDR + Crystal Clarity + Canon Filmic LUT + CAS Sharpening
         val effectiveHdrStrength = if (options.enableSmartHdr) {
@@ -1229,7 +1235,15 @@ object CanonPhotoProcessor {
         val bGain = ((0.975f / effectiveWarmth) * awbGains.bGain).coerceIn(0.84f, 1.14f)
 
         // Reduced additive offsets vs v4 so shadows stay pure black (crystal clear, never milky!)
+        if (style == PhotoColorStyle.SENSOR_NATIVE) return
+
         val canonArray = when (style) {
+            PhotoColorStyle.SENSOR_NATIVE -> floatArrayOf(
+                1f, 0f, 0f, 0f, 0f,
+                0f, 1f, 0f, 0f, 0f,
+                0f, 0f, 1f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
+            )
             PhotoColorStyle.CANON_PORTRAIT -> floatArrayOf(
                 rGain * 1.02f, 0.018f, -0.012f, 0f, 1.0f,
                 -0.010f, gGain * 1.00f, 0.010f, 0f, 0.4f,
@@ -1237,24 +1251,49 @@ object CanonPhotoProcessor {
                 0f, 0f, 0f, 1f, 0f
             )
             PhotoColorStyle.CANON_FAITHFUL -> floatArrayOf(
-                1.012f * (1f + wbOffset * 0.5f), 0.008f, -0.006f, 0f, 0.0f,
-                -0.005f, 1.002f, 0.005f, 0f, 0.0f,
-                0.005f, -0.008f, 0.994f * (1f - wbOffset * 0.5f), 0f, 0.0f,
+                1.010f * awbGains.rGain * (1f + wbOffset * 0.5f), 0.008f, -0.006f, 0f, 0.0f,
+                -0.005f, 1.000f * awbGains.gGain * greenTrim, 0.005f, 0f, 0.0f,
+                0.005f, -0.008f, 0.996f * awbGains.bGain * (1f - wbOffset * 0.5f), 0f, 0.0f,
                 0f, 0f, 0f, 1f, 0f
             )
             PhotoColorStyle.CANON_STANDARD -> floatArrayOf(
-                rGain * 1.026f, 0.016f, -0.018f, 0f, 0.6f,
-                -0.014f, gGain * 1.006f, 0.014f, 0f, 0.0f,
-                0.010f, -0.018f, bGain * 1.024f, 0f, 0.3f,
+                rGain * 1.024f, 0.015f, -0.016f, 0f, 0.5f,
+                -0.012f, gGain * 1.005f, 0.012f, 0f, 0.0f,
+                0.008f, -0.016f, bGain * 1.022f, 0f, 0.2f,
+                0f, 0f, 0f, 1f, 0f
+            )
+            // Sony Alpha Creative Look ST (Standard): crisp neutral-modern whites, deep sapphire blues, clean skin
+            PhotoColorStyle.SONY_CREATIVE_ST -> floatArrayOf(
+                (1.012f * awbGains.rGain * (1f + wbOffset * 0.5f)).coerceIn(0.92f, 1.12f), -0.006f, 0.004f, 0f, 0.0f,
+                -0.004f, (1.012f * awbGains.gGain * greenTrim).coerceIn(0.94f, 1.05f), -0.004f, 0f, 0.0f,
+                -0.006f, 0.008f, (1.028f * awbGains.bGain * (1f - wbOffset * 0.5f)).coerceIn(0.92f, 1.14f), 0f, 0.0f,
+                0f, 0f, 0f, 1f, 0f
+            )
+            // Sony Alpha Creative Look FL (Film): rich contrast, cinematic teal-blue sky, moody muted greens
+            PhotoColorStyle.SONY_CREATIVE_FL -> floatArrayOf(
+                (1.032f * awbGains.rGain * (1f + wbOffset * 0.5f)).coerceIn(0.92f, 1.15f), -0.018f, -0.008f, 0f, 0.4f,
+                -0.012f, (0.986f * awbGains.gGain * greenTrim).coerceIn(0.92f, 1.04f), 0.018f, 0f, 0.0f,
+                -0.012f, 0.020f, (1.028f * awbGains.bGain * (1f - wbOffset * 0.5f)).coerceIn(0.92f, 1.14f), 0f, 0.5f,
+                0f, 0f, 0f, 1f, 0f
+            )
+            // Sony S-Cinetone (FX3 / A7S III): natural midtones, cinema skin warmth, silky highlight separation
+            PhotoColorStyle.SONY_S_CINETONE -> floatArrayOf(
+                (1.022f * awbGains.rGain * (1f + wbOffset * 0.5f)).coerceIn(0.92f, 1.14f), 0.012f, -0.014f, 0f, 0.8f,
+                -0.006f, (1.006f * awbGains.gGain * greenTrim).coerceIn(0.94f, 1.05f), 0.006f, 0f, 0.3f,
+                0.006f, -0.008f, (1.012f * awbGains.bGain * (1f - wbOffset * 0.5f)).coerceIn(0.90f, 1.12f), 0f, 0.6f,
                 0f, 0f, 0f, 1f, 0f
             )
         }
 
         val cm = ColorMatrix(canonArray)
         val satBoost = when (style) {
-            PhotoColorStyle.CANON_STANDARD -> 1.09f
-            PhotoColorStyle.CANON_PORTRAIT -> 1.05f
-            PhotoColorStyle.CANON_FAITHFUL -> 1.02f
+            PhotoColorStyle.SENSOR_NATIVE -> 1.00f
+            PhotoColorStyle.CANON_STANDARD -> 1.08f
+            PhotoColorStyle.CANON_PORTRAIT -> 1.04f
+            PhotoColorStyle.CANON_FAITHFUL -> 1.01f
+            PhotoColorStyle.SONY_CREATIVE_ST -> 1.06f
+            PhotoColorStyle.SONY_CREATIVE_FL -> 0.94f
+            PhotoColorStyle.SONY_S_CINETONE -> 0.98f
         }
         cm.postConcat(ColorMatrix().apply { setSaturation(satBoost) })
 
@@ -1328,9 +1367,13 @@ object CanonPhotoProcessor {
             }
         }
 
-        val dehazeBlack = (blackFloor * 0.72f * sensorDehazeScale).coerceAtMost(42f) / 255f
-        val dehazeWhite = (255f - (255 - whiteCeil) * 0.45f) / 255f
-        val dehazeSpan = (dehazeWhite - dehazeBlack).coerceAtLeast(0.76f)
+        // v25.0 Color-Consistency Fix: tighten black/white stretch bounds (<= 14/255) so panning past
+        // a dark object NEVER causes a sudden contrast/saturation jump between consecutive shots!
+        val dehazeBlack = if (style == PhotoColorStyle.SENSOR_NATIVE) 0f
+            else (blackFloor * 0.38f * sensorDehazeScale).coerceAtMost(14f) / 255f
+        val dehazeWhite = if (style == PhotoColorStyle.SENSOR_NATIVE) 1f
+            else (255f - (255 - whiteCeil).coerceAtMost(12) * 0.35f) / 255f
+        val dehazeSpan = (dehazeWhite - dehazeBlack).coerceAtLeast(0.90f)
 
         // Large-radius blurred luma map used for BOTH Optical Clarity & Smart HDR
         val blurred = fastBoxBlurSmall(small, radius = 4)
@@ -1349,32 +1392,68 @@ object CanonPhotoProcessor {
         }
 
         val contrastStrength = when (style) {
-            PhotoColorStyle.CANON_STANDARD -> 0.18f
-            PhotoColorStyle.CANON_PORTRAIT -> 0.12f
-            PhotoColorStyle.CANON_FAITHFUL -> 0.09f
+            PhotoColorStyle.SENSOR_NATIVE -> 0.0f
+            PhotoColorStyle.CANON_STANDARD -> 0.16f
+            PhotoColorStyle.CANON_PORTRAIT -> 0.11f
+            PhotoColorStyle.CANON_FAITHFUL -> 0.08f
+            PhotoColorStyle.SONY_CREATIVE_ST -> 0.15f
+            PhotoColorStyle.SONY_CREATIVE_FL -> 0.22f
+            PhotoColorStyle.SONY_S_CINETONE -> 0.08f
         }
 
         val lutR = IntArray(256)
         val lutG = IntArray(256)
         val lutB = IntArray(256)
         for (i in 0..255) {
+            if (style == PhotoColorStyle.SENSOR_NATIVE) {
+                // 100% pure native sensor/ISP color tone curve (no color tint or S-curve!)
+                lutR[i] = i; lutG[i] = i; lutB[i] = i
+                continue
+            }
             val rawX = i / 255f
             val x = ((rawX - dehazeBlack) / dehazeSpan).coerceIn(0f, 1f)
             val sCurve = x + contrastStrength * (x * (1f - x) * (2f * x - 1f))
-            val knee = highlightKnee.coerceIn(0.68f, 0.82f)
-            val kneeSpan = (1f - knee + 0.02f)
-            val rolled = if (sCurve > knee) {
-                knee + (1f - knee) * (1f - exp(-((sCurve - knee) / kneeSpan).toDouble()).toFloat())
+            val effectiveKnee = if (style == PhotoColorStyle.SONY_S_CINETONE) {
+                min(highlightKnee, 0.72f)
+            } else {
+                highlightKnee.coerceIn(0.68f, 0.82f)
+            }
+            val kneeSpan = (1f - effectiveKnee + 0.02f)
+            val rolled = if (sCurve > effectiveKnee) {
+                effectiveKnee + (1f - effectiveKnee) * (1f - exp(-((sCurve - effectiveKnee) / kneeSpan).toDouble()).toFloat())
             } else {
                 sCurve
             }
-            val rVal = (rolled + 0.007f * x * (1f - x)).coerceIn(0f, 1f)
-            val gVal = (rolled + (if (portraitBoost) 0.002f else 0.0f) * x * (1f - x)).coerceIn(0f, 1f)
-            val bVal = (rolled - 0.004f * x * (1f - x) + 0.003f * (1f - x).pow(2)).coerceIn(0f, 1f)
 
-            lutR[i] = (rVal * 255f + 0.5f).toInt().coerceIn(0, 255)
-            lutG[i] = (gVal * 255f + 0.5f).toInt().coerceIn(0, 255)
-            lutB[i] = (bVal * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val rTint: Float
+            val gTint: Float
+            val bTint: Float
+            when (style) {
+                PhotoColorStyle.SONY_CREATIVE_ST -> {
+                    rTint = 0.001f * x * (1f - x)
+                    gTint = 0.001f * x * (1f - x)
+                    bTint = 0.004f * x * (1f - x)
+                }
+                PhotoColorStyle.SONY_CREATIVE_FL -> {
+                    rTint = 0.005f * x * (1f - x) - 0.004f * (1f - x).pow(2)
+                    gTint = -0.002f * x * (1f - x)
+                    bTint = 0.008f * (1f - x).pow(2)
+                }
+                PhotoColorStyle.SONY_S_CINETONE -> {
+                    rTint = 0.006f * x * (1f - x)
+                    gTint = 0.003f * x * (1f - x)
+                    bTint = -0.002f * x * (1f - x) + 0.004f * (1f - x).pow(2)
+                }
+                else -> {
+                    rTint = 0.007f * x * (1f - x)
+                    gTint = (if (portraitBoost) 0.002f else 0.0f) * x * (1f - x)
+                    bTint = -0.004f * x * (1f - x) + 0.003f * (1f - x).pow(2)
+                }
+            }
+
+            lutR[i] = ((rolled + rTint).coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            lutG[i] = ((rolled + gTint).coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            lutB[i] = ((rolled + bTint).coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
         }
 
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)

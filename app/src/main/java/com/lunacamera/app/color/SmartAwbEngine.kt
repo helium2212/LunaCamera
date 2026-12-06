@@ -12,19 +12,32 @@ data class AwbGains(
 )
 
 /**
- * Luna Camera v14.0 — Hybrid Gray-Edge + Neutral White-Patch Auto White Balance Engine.
+ * Luna Camera v25.0 — Temporally-Consistent Hybrid AWB Refinement Engine.
  *
- * Inspired by Canon AWB-W (White Priority / Ambience Priority) & Google Learning AWB:
- * 1. Dual-Cue Illuminant Estimation on a fast 96px proxy (< 2ms):
- *    - Cue A (Near-Neutral Bright Highlights): identifies non-clipped neutral white/grey surfaces
- *      (luma 160..244, low saturation) to lock accurate light-source temperature.
- *    - Cue B (Gray-Edge Gradients): averages RGB gradients across edges so large colored walls,
- *      grass, or wooden tables NEVER fool the white balance!
- * 2. Conservative Clamping & Canon Ambience Preservation:
- *    - Blends estimated correction gently (45%-55% strength) and clamps gains to [0.88..1.14]
- *      so sunset warmth and warm indoor ambiance stay natural while ugly green/cyan casts vanish.
+ * Fixes shot-to-shot color inconsistency caused by stateless per-frame AWB swings:
+ * 1. Continuous Smooth Cue Blending: eliminates the hard `wpCount >= 18` switching cliff that
+ *    previously caused abrupt warm/cool jumps when a white wall entered or left the frame.
+ * 2. Conservative Refinement Clamping ([0.95..1.06]): respects the hardware ISP's temporally-stable
+ *    AWB while gently trimming residual indoor green/cyan casts without over-correcting.
+ * 3. 25-Second Temporal EMA Lock: smoothly anchors consecutive shots in the same lighting so
+ *    shot #1, #2, #3... have rock-solid, consistent color balance!
  */
 object SmartAwbEngine {
+
+    private val lock = Any()
+    private var lastShotTimeMs: Long = 0L
+    private var prevR: Float = 1.0f
+    private var prevG: Float = 1.0f
+    private var prevB: Float = 1.0f
+
+    fun resetTemporalMemory() {
+        synchronized(lock) {
+            lastShotTimeMs = 0L
+            prevR = 1.0f
+            prevG = 1.0f
+            prevB = 1.0f
+        }
+    }
 
     fun estimateRefinementGains(
         bitmap: Bitmap,
@@ -62,10 +75,10 @@ object SmartAwbEngine {
                 val minC = min(r, min(g, b))
                 val luma = (r * 77 + g * 150 + b * 29) ushr 8
 
-                // Cue A: Near-neutral non-clipped highlight patch (White-Patch)
+                // Cue A: Near-neutral non-clipped highlight patch
                 if (luma in 145..244 && maxC > 0) {
                     val sat = (maxC - minC).toFloat() / maxC.toFloat()
-                    if (sat < 0.22f) {
+                    if (sat < 0.20f) {
                         wpR += r
                         wpG += g
                         wpB += b
@@ -73,7 +86,7 @@ object SmartAwbEngine {
                     }
                 }
 
-                // Cue B: Gray-Edge horizontal & vertical gradient (robust against large colored backgrounds)
+                // Cue B: Gray-Edge gradient
                 val pl = pix[row + x - 1]
                 val pu = pix[row - pw + x]
                 val dr = abs(r - ((pl ushr 16) and 0xFF)) + abs(r - ((pu ushr 16) and 0xFF))
@@ -81,7 +94,6 @@ object SmartAwbEngine {
                 val db = abs(b - (pl and 0xFF)) + abs(b - (pu and 0xFF))
                 val grad = dr + dg + db
                 if (grad in 24..220 && luma in 35..238) {
-                    // Exclude strong skin-tone edges so portrait faces aren't cooled down
                     val isLikelySkin = (r > 95 && r > g + 14 && g > b + 10)
                     if (!isLikelySkin) {
                         edgeR += dr
@@ -93,61 +105,74 @@ object SmartAwbEngine {
             }
         }
 
-        // Fuse Cue A (White-Patch) and Cue B (Gray-Edge)
-        var estR = 1.0
-        var estG = 1.0
-        var estB = 1.0
-
-        val hasWp = wpCount >= 18
-        val hasEdge = edgeWeight >= 40.0
-
-        if (!hasWp && !hasEdge) {
-            return AwbGains(1.0f, 1.0f, 1.0f)
+        // Smooth continuous confidence weights (ZERO hard switching cliffs!)
+        val wpConf = (wpCount / 40.0).coerceIn(0.0, 1.0)
+        val edgeConf = (edgeWeight / 80.0).coerceIn(0.0, 1.0)
+        val totalConf = wpConf * 0.60 + edgeConf * 0.40
+        if (totalConf < 0.12) {
+            return applyTemporalSmoothing(1.0f, 1.0f, 1.0f)
         }
 
-        if (hasWp && hasEdge) {
-            val wpAvg = (wpR + wpG + wpB) / 3.0
-            val eAvg = (edgeR + edgeG + edgeB) / 3.0
-            val gWpR = if (wpR > 1.0) wpAvg / wpR else 1.0
-            val gWpG = if (wpG > 1.0) wpAvg / wpG else 1.0
-            val gWpB = if (wpB > 1.0) wpAvg / wpB else 1.0
+        val wpAvg = (wpR + wpG + wpB) / 3.0
+        val gWpR = if (wpR > 1.0) wpAvg / wpR else 1.0
+        val gWpG = if (wpG > 1.0) wpAvg / wpG else 1.0
+        val gWpB = if (wpB > 1.0) wpAvg / wpB else 1.0
 
-            val gER = if (edgeR > 1.0) eAvg / edgeR else 1.0
-            val gEG = if (edgeG > 1.0) eAvg / edgeG else 1.0
-            val gEB = if (edgeB > 1.0) eAvg / edgeB else 1.0
+        val eAvg = (edgeR + edgeG + edgeB) / 3.0
+        val gER = if (edgeR > 1.0) eAvg / edgeR else 1.0
+        val gEG = if (edgeG > 1.0) eAvg / edgeG else 1.0
+        val gEB = if (edgeB > 1.0) eAvg / edgeB else 1.0
 
-            estR = gWpR * 0.62 + gER * 0.38
-            estG = gWpG * 0.62 + gEG * 0.38
-            estB = gWpB * 0.62 + gEB * 0.38
-        } else if (hasWp) {
-            val wpAvg = (wpR + wpG + wpB) / 3.0
-            estR = if (wpR > 1.0) wpAvg / wpR else 1.0
-            estG = if (wpG > 1.0) wpAvg / wpG else 1.0
-            estB = if (wpB > 1.0) wpAvg / wpB else 1.0
-        } else {
-            val eAvg = (edgeR + edgeG + edgeB) / 3.0
-            estR = if (edgeR > 1.0) eAvg / edgeR else 1.0
-            estG = if (edgeG > 1.0) eAvg / edgeG else 1.0
-            estB = if (edgeB > 1.0) eAvg / edgeB else 1.0
+        val wWp = wpConf * 0.60
+        val wEdge = edgeConf * 0.40
+        val invTotal = 1.0 / (wWp + wEdge).coerceAtLeast(1e-6)
+
+        val estR = (gWpR * wWp + gER * wEdge) * invTotal
+        val estG = (gWpG * wWp + gEG * wEdge) * invTotal
+        val estB = (gWpB * wWp + gEB * wEdge) * invTotal
+
+        // Subtle, rock-solid correction strength (respects hardware ISP AWB so colors never drift wildly!)
+        val baseStrength = when {
+            isPortraitMode -> 0.18f
+            isIqooMediaTek -> 0.30f
+            else -> 0.22f
         }
+        val effStrength = (baseStrength * totalConf.toFloat()).coerceIn(0.0f, 0.30f)
 
-        // Preserve Canon natural warmth & skin ambiance (partial correction strength)
-        val strength = when {
-            isPortraitMode -> 0.48f
-            isIqooMediaTek -> 0.68f // Stronger green/cyan & tungsten neutralization on Dimensity/OriginOS
-            else -> 0.58f
-        }
-
-        // Normalize around green = 1.0 so overall brightness stays untouched
         val normR = (estR / estG.coerceAtLeast(0.5)).toFloat()
         val normB = (estB / estG.coerceAtLeast(0.5)).toFloat()
 
-        val finalR = (1.0f + (normR - 1.0f) * strength).coerceIn(0.86f, 1.18f)
-        val finalB = (1.0f + (normB - 1.0f) * strength).coerceIn(0.86f, 1.16f)
-        // Subtle green tint neutralization if scene had fluorescent green cast
+        val rawR = (1.0f + (normR - 1.0f) * effStrength).coerceIn(0.95f, 1.06f)
+        val rawB = (1.0f + (normB - 1.0f) * effStrength).coerceIn(0.95f, 1.06f)
         val greenCast = (estG - (estR + estB) * 0.5).toFloat()
-        val finalG = (1.0f + (greenCast * 0.25f)).coerceIn(0.96f, 1.02f)
+        val rawG = (1.0f + (greenCast * 0.16f * totalConf.toFloat())).coerceIn(0.98f, 1.015f)
 
-        return AwbGains(finalR, finalG, finalB)
+        return applyTemporalSmoothing(rawR, rawG, rawB)
+    }
+
+    private fun applyTemporalSmoothing(r: Float, g: Float, b: Float): AwbGains {
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            val dt = now - lastShotTimeMs
+            val outR: Float
+            val outG: Float
+            val outB: Float
+
+            if (lastShotTimeMs > 0L && dt in 0L..25_000L) {
+                // Consecutive shots within 25s: blend 60% previous anchor + 40% new -> consistent gallery!
+                outR = prevR * 0.60f + r * 0.40f
+                outG = prevG * 0.60f + g * 0.40f
+                outB = prevB * 0.60f + b * 0.40f
+            } else {
+                outR = r
+                outG = g
+                outB = b
+            }
+            prevR = outR
+            prevG = outG
+            prevB = outB
+            lastShotTimeMs = now
+            return AwbGains(outR, outG, outB)
+        }
     }
 }

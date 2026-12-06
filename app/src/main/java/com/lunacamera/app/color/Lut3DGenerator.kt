@@ -114,6 +114,36 @@ object Lut3DGenerator {
                 g = filmicS(ng, 0.18f)
                 b = filmicS(nb, 0.18f)
             }
+            5 -> {
+                // Sensor Native (Filter Off): 100% identity pass-through
+            }
+            6 -> {
+                // Sony Creative Look ST (Alpha A7 IV / A7R V): crisp neutral whites, deep sapphire blues, clean modern skin
+                val nr = (r * 1.012f - g * 0.006f + b * 0.004f).coerceIn(0f, 1f)
+                val ng = (-r * 0.004f + g * 1.014f - b * 0.004f).coerceIn(0f, 1f)
+                val nb = (-r * 0.006f + g * 0.008f + b * 1.026f).coerceIn(0f, 1f)
+                r = filmicS(nr, 0.12f)
+                g = filmicS(ng, 0.12f)
+                b = filmicS(nb, 0.12f)
+            }
+            7 -> {
+                // Sony Creative Look FL (Film): rich moody contrast, cinematic teal-blue sky, muted greens
+                val nr = (r * 1.030f - g * 0.016f - b * 0.008f).coerceIn(0f, 1f)
+                val ng = (-r * 0.010f + g * 0.988f + b * 0.016f).coerceIn(0f, 1f)
+                val nb = (-r * 0.012f + g * 0.018f + b * 1.024f).coerceIn(0f, 1f)
+                r = filmicS(nr, 0.18f)
+                g = filmicS(ng, 0.18f)
+                b = filmicS(nb, 0.18f)
+            }
+            8 -> {
+                // Sony S-Cinetone (FX3 / A7S III): soft cinema midtones, silky highlight shoulder, natural warm skin
+                val nr = (r * 1.022f + g * 0.010f - b * 0.012f).coerceIn(0f, 1f)
+                val ng = (-r * 0.006f + g * 1.008f + b * 0.006f).coerceIn(0f, 1f)
+                val nb = (r * 0.004f - g * 0.006f + b * 1.012f).coerceIn(0f, 1f)
+                r = softShoulder(nr, 0.72f)
+                g = softShoulder(ng, 0.72f)
+                b = softShoulder(nb, 0.72f)
+            }
         }
         return Triple(r, g, b)
     }
