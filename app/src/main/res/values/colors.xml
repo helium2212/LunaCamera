@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="luna_black">#FF000000</color>
+    <color name="luna_obsidian">#FF0A0C10</color>
+    <color name="luna_cyan">#FF00A8E8</color>
+    <color name="luna_amber">#FFFFB300</color>
+    <color name="luna_crimson">#FFE53935</color>
+    <color name="luna_white">#FFFFFFFF</color>
+</resources>

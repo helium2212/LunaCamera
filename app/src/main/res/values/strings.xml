@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Luna Camera</string>
+    <string name="permission_title">Luna Camera Permissions</string>
+    <string name="permission_desc">Camera and Microphone access are required for Canon Color photography, Lumia Pro manual controls, and high-bitrate stereo video recording.</string>
+    <string name="permission_grant">Grant Access</string>
+</resources>

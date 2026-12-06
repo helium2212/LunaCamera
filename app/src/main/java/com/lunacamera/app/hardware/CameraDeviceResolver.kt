@@ -1,0 +1,242 @@
+package com.lunacamera.app.hardware
+
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.media.MediaRecorder
+import android.os.Build
+import android.util.Range
+import android.util.Size
+import kotlin.math.abs
+import kotlin.math.atan
+
+data class ResolvedCameraTopology(
+    val mainBackCameraId: String,
+    val ultraWideCameraId: String?,
+    val ultraWideViaLogicalZoom: Boolean,
+    val ultraWideMinZoomRatio: Float,
+    val frontCameraId: String?,
+    val effectiveHasUltraWide: Boolean,
+    val mainFullResSize: Size,
+    val mainFullResUsesMaxPixelMode: Boolean,
+    val mainStandard12MpSize: Size,
+    val ultraWideMaxSize: Size?,
+    val frontMaxSize: Size?,
+    val supports4k30: Boolean,
+    val supports4k60: Boolean,
+    val supports1080p60: Boolean,
+    val mainSensorFocalLengthMm: Float,
+    val isoRange: Range<Int>,
+    val exposureTimeRangeNs: Range<Long>,
+    val minFocusDistance: Float,
+    val evRange: Range<Int>,
+    val evStep: Float
+)
+
+object CameraDeviceResolver {
+
+    fun resolve(cameraManager: CameraManager, profile: DeviceProfile): ResolvedCameraTopology {
+        val ids = cameraManager.cameraIdList
+        var frontId: String? = null
+        var bestUltraWideId: String? = null
+        var bestUltraWideFov = 0.0
+
+        val backCandidates = mutableListOf<Pair<String, CameraCharacteristics>>()
+
+        for (id in ids) {
+            val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val facing = chars.get(CameraCharacteristics.LENS_FACING) ?: continue
+            if (facing == CameraCharacteristics.LENS_FACING_BACK) {
+                backCandidates.add(id to chars)
+            } else if (facing == CameraCharacteristics.LENS_FACING_FRONT && frontId == null) {
+                frontId = id
+            }
+        }
+
+        val mainBackId = backCandidates.firstOrNull { it.first == "0" }?.first
+            ?: backCandidates.maxByOrNull { (_, c) ->
+                val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val largest = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height }
+                (largest?.width ?: 0) * (largest?.height ?: 0)
+            }?.first
+            ?: ids.first()
+
+        val mainChars = cameraManager.getCameraCharacteristics(mainBackId)
+        val mainBackFov = computeHorizontalFovDegrees(mainChars) ?: 78.0
+
+        var minZoomRatio = 1.0f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val zoomRange = mainChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (zoomRange != null) {
+                minZoomRatio = zoomRange.lower
+            }
+        }
+
+        val supportsLogicalUltraWide = profile.hasUltraWideCamera && minZoomRatio <= 0.8f
+
+        if (profile.hasUltraWideCamera) {
+            for ((id, chars) in backCandidates) {
+                if (id == mainBackId) continue
+                if (profile.skipAuxMonochromeDepthCameras && isDepthOrAuxTinySensor(chars)) continue
+                val fov = computeHorizontalFovDegrees(chars) ?: continue
+                if (fov > 96.0 && fov > mainBackFov + 15.0 && fov > bestUltraWideFov) {
+                    bestUltraWideFov = fov
+                    bestUltraWideId = id
+                }
+            }
+        }
+
+        val effectiveHasUltraWide = if (!profile.hasUltraWideCamera) {
+            false
+        } else {
+            bestUltraWideId != null || supportsLogicalUltraWide
+        }
+
+        val (fullResSize, usesMaxPixelMode) = findMaxUncroppedJpegSize(mainChars)
+        val standard12MpSize = findNearest12MpJpegSize(mainChars)
+        val uwSize = bestUltraWideId?.let {
+            findMaxUncroppedJpegSize(cameraManager.getCameraCharacteristics(it)).first
+        } ?: if (supportsLogicalUltraWide) standard12MpSize else null
+
+        val frontSize = frontId?.let {
+            findMaxUncroppedJpegSize(cameraManager.getCameraCharacteristics(it)).first
+        }
+
+        val (supports4k30, supports4k60, supports1080p60) = probeVideoCapabilities(mainChars, profile)
+
+        val isoRange = mainChars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            ?: Range(50, 3200)
+        val expRange = mainChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?: Range(100_000L, 4_000_000_000L)
+        val minFocus = mainChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
+        val evRange = mainChars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
+        val evStep = mainChars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.25f
+        val focalLen = mainChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
+
+        return ResolvedCameraTopology(
+            mainBackCameraId = mainBackId,
+            ultraWideCameraId = if (effectiveHasUltraWide) bestUltraWideId else null,
+            ultraWideViaLogicalZoom = effectiveHasUltraWide && bestUltraWideId == null && supportsLogicalUltraWide,
+            ultraWideMinZoomRatio = if (effectiveHasUltraWide) minZoomRatio.coerceAtMost(profile.ultraWideZoomRatio) else 1.0f,
+            frontCameraId = frontId,
+            effectiveHasUltraWide = effectiveHasUltraWide,
+            mainFullResSize = fullResSize,
+            mainFullResUsesMaxPixelMode = usesMaxPixelMode,
+            mainStandard12MpSize = standard12MpSize,
+            ultraWideMaxSize = uwSize,
+            frontMaxSize = frontSize,
+            supports4k30 = supports4k30,
+            supports4k60 = supports4k60,
+            supports1080p60 = supports1080p60,
+            mainSensorFocalLengthMm = focalLen,
+            isoRange = isoRange,
+            exposureTimeRangeNs = expRange,
+            minFocusDistance = minFocus,
+            evRange = evRange,
+            evStep = evStep
+        )
+    }
+
+    private fun isDepthOrAuxTinySensor(chars: CameraCharacteristics): Boolean {
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT) &&
+            !caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
+        ) {
+            return true
+        }
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return true
+        val largest = map.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height } ?: return true
+        val megapixels = (largest.width.toLong() * largest.height.toLong()) / 1_000_000.0
+        return megapixels < 5.0
+    }
+
+    private fun computeHorizontalFovDegrees(chars: CameraCharacteristics): Double? {
+        val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: return null
+        val focal = focalLengths.firstOrNull() ?: return null
+        if (focal <= 0f || sensorSize.width <= 0f) return null
+        return Math.toDegrees(2.0 * atan((sensorSize.width / (2.0 * focal))))
+    }
+
+    fun findMaxUncroppedJpegSize(chars: CameraCharacteristics): Pair<Size, Boolean> {
+        val stdMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val stdLargest = stdMap?.getOutputSizes(ImageFormat.JPEG)
+            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: Size(4000, 3000)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val maxMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            val maxResLargest = maxMap?.getOutputSizes(ImageFormat.JPEG)
+                ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            if (maxResLargest != null &&
+                maxResLargest.width.toLong() * maxResLargest.height.toLong() >
+                stdLargest.width.toLong() * stdLargest.height.toLong()
+            ) {
+                return maxResLargest to true
+            }
+        }
+        return stdLargest to false
+    }
+
+    fun findNearest12MpJpegSize(chars: CameraCharacteristics): Size {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+        if (sizes.isEmpty()) return Size(4000, 3000)
+
+        val fourThreeSizes = sizes.filter {
+            val ratio = it.width.toFloat() / it.height.toFloat()
+            abs(ratio - (4f / 3f)) < 0.08f
+        }
+        val pool = if (fourThreeSizes.isNotEmpty()) fourThreeSizes else sizes
+        val targetPixels = 12_000_000L
+        return pool.minByOrNull { abs(it.width.toLong() * it.height.toLong() - targetPixels) }
+            ?: Size(4000, 3000)
+    }
+
+    private fun probeVideoCapabilities(
+        chars: CameraCharacteristics,
+        profile: DeviceProfile
+    ): Triple<Boolean, Boolean, Boolean> {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: return Triple(true, profile.supports4k60Hardware, profile.supports1080p60Hardware)
+
+        val videoSizes = map.getOutputSizes(MediaRecorder::class.java).orEmpty()
+        val has4k = videoSizes.any { it.width >= 3840 && it.height >= 2160 }
+        val has1080p = videoSizes.any { it.width >= 1920 && it.height >= 1080 }
+
+        var hw4k60 = false
+        var hw1080p60 = false
+
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        val has60FpsAe = fpsRanges.any { it.upper >= 60 }
+
+        if (has4k && has60FpsAe) {
+            val uhd = videoSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
+            if (uhd != null) {
+                val minDurationNs = runCatching {
+                    map.getOutputMinFrameDuration(MediaRecorder::class.java, uhd)
+                }.getOrDefault(0L)
+                hw4k60 = (minDurationNs in 1L..18_000_000L) || profile.supports4k60Hardware
+            }
+        }
+
+        if (has1080p && has60FpsAe) {
+            val fhd = videoSizes.firstOrNull { it.width == 1920 && it.height == 1080 }
+            if (fhd != null) {
+                val minDurationNs = runCatching {
+                    map.getOutputMinFrameDuration(MediaRecorder::class.java, fhd)
+                }.getOrDefault(0L)
+                hw1080p60 = (minDurationNs in 1L..18_000_000L) || profile.supports1080p60Hardware
+            }
+        }
+
+        val final4k60 = if (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN) {
+            hw4k60 && profile.supports4k60Hardware
+        } else {
+            hw4k60
+        }
+
+        return Triple(has4k, final4k60, hw1080p60)
+    }
+}

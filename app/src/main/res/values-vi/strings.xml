@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Luna Camera</string>
+    <string name="permission_title">Cấp quyền cho Luna Camera</string>
+    <string name="permission_desc">Cần quyền Máy ảnh và Micro để chụp ảnh màu Canon, điều khiển vòng xoay Lumia Pro và quay video kèm âm thanh stereo chất lượng cao.</string>
+    <string name="permission_grant">Cấp quyền ngay</string>
+</resources>
