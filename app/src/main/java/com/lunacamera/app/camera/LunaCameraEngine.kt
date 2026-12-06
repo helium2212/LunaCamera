@@ -80,6 +80,14 @@ class LunaCameraEngine(
     private var currentBokehAperture: Float = 2.0f
     private var forceStandardFallbackForMaxRes: Boolean = false
 
+    // Multi-Frame Noise Reduction (MFNR) burst collector
+    private val burstLock = Any()
+    private val burstFrames = mutableListOf<ByteArray>()
+    private var expectedBurstCount: Int = 1
+    private var isCollectingBurst: Boolean = false
+    @Volatile
+    private var lastAfState: Int = CameraMetadata.CONTROL_AF_STATE_INACTIVE
+
     var onStatusMessage: ((String) -> Unit)? = null
     var onMediaSaved: ((Uri) -> Unit)? = null
     var onCapturingChanged: ((Boolean) -> Unit)? = null
@@ -344,15 +352,31 @@ class LunaCameraEngine(
 
         if (currentMode != CaptureMode.VIDEO) {
             val captureSize = chooseStillCaptureSize(chars)
-            // Buffer up to 3 frames for Zero-Shutter-Lag rapid shooting!
-            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 3)
+            // Buffer up to 6 frames for Multi-Frame Noise Reduction (MFNR) 4-frame burst stacking
+            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 6)
             reader.setOnImageAvailableListener({ r ->
-                val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
                 val buffer = image.planes[0].buffer
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
                 image.close()
-                processAndSaveCapturedPhoto(bytes)
+
+                var completedBurst: List<ByteArray>? = null
+                synchronized(burstLock) {
+                    if (isCollectingBurst) {
+                        burstFrames.add(bytes)
+                        if (burstFrames.size >= expectedBurstCount) {
+                            completedBurst = burstFrames.toList()
+                            burstFrames.clear()
+                            isCollectingBurst = false
+                        }
+                    } else {
+                        completedBurst = listOf(bytes)
+                    }
+                }
+                completedBurst?.let { frames ->
+                    processAndSaveCapturedBurst(frames)
+                }
             }, handler)
             imageReader = reader
             outputConfigs.add(OutputConfiguration(reader.surface))
@@ -393,6 +417,18 @@ class LunaCameraEngine(
         }
     }
 
+    private val previewAfTrackerCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            result.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE)?.let {
+                lastAfState = it
+            }
+        }
+    }
+
     private fun startRepeatingPreview(
         camera: CameraDevice,
         session: CameraCaptureSession,
@@ -410,7 +446,7 @@ class LunaCameraEngine(
         previewRequestBuilder = builder
         applyHardwareAndManualParameters(builder, chars, isStillCapture = false)
         runCatching {
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            session.setRepeatingRequest(builder.build(), previewAfTrackerCallback, cameraHandler)
         }
     }
 
@@ -447,6 +483,23 @@ class LunaCameraEngine(
         val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
         if (tonemapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
             builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+        }
+        if (isStillCapture) {
+            val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+            if (hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            }
+            val shadingModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
+            if (shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+            }
+            val aberrationModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+            if (aberrationModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY
+                )
+            }
         }
 
         // Fast preview edge/NR vs high-quality still capture (keeps preview 60fps silky smooth!)
@@ -608,37 +661,90 @@ class LunaCameraEngine(
         onShutterFired?.invoke()
 
         handler.post {
-            runCatching {
-                val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(reader.surface)
-                    set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                    set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
-                }
-                applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
+            val needAfSettle = currentManual.focusNormalized == null &&
+                (lastAfState == CameraMetadata.CONTROL_AF_STATE_ACTIVE_SCAN ||
+                    lastAfState == CameraMetadata.CONTROL_AF_STATE_PASSIVE_SCAN)
 
+            if (needAfSettle) {
+                // Give lens 180ms to finish focusing so photo is razor sharp instead of blurry
+                handler.postDelayed({
+                    executeMfnrBurstCapture(camera, session, reader, chars, handler)
+                }, 180L)
+            } else {
+                executeMfnrBurstCapture(camera, session, reader, chars, handler)
+            }
+        }
+    }
+
+    private fun executeMfnrBurstCapture(
+        camera: CameraDevice,
+        session: CameraCaptureSession,
+        reader: ImageReader,
+        chars: CameraCharacteristics,
+        handler: Handler
+    ) {
+        runCatching {
+            // Use 4-frame Multi-Frame Noise Reduction (MFNR) burst on 12MP/0.5x/Portrait/Bokeh
+            // Use 1 frame on 64MP/50MP MAX or manual long-exposure (> 1/15s) to stay fast & RAM-safe
+            val isLongExposure = (currentManual.shutterSpeedNs ?: 0L) > 66_000_000L
+            val burstCount = if (currentMode == CaptureMode.FULL_RES_UNCROPPED || isLongExposure) 1 else 4
+
+            synchronized(burstLock) {
+                burstFrames.clear()
+                expectedBurstCount = burstCount
+                isCollectingBurst = burstCount > 1
+            }
+
+            val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
+            }
+            applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
+            val request = captureBuilder.build()
+
+            if (burstCount > 1) {
+                val requests = List(burstCount) { request }
+                session.captureBurst(
+                    requests,
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureSequenceCompleted(
+                            session: CameraCaptureSession,
+                            sequenceId: Int,
+                            frameNumber: Long
+                        ) {
+                            onCapturingChanged?.invoke(false)
+                        }
+                    },
+                    handler
+                )
+            } else {
                 session.capture(
-                    captureBuilder.build(),
+                    request,
                     object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureCompleted(
                             session: CameraCaptureSession,
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
-                            // Unlock shutter right away so user can keep snapping rapidly!
                             onCapturingChanged?.invoke(false)
                         }
                     },
                     handler
                 )
-            }.onFailure {
-                onCapturingChanged?.invoke(false)
-                onStatusMessage?.invoke("Lỗi chụp ảnh: ${it.localizedMessage}")
             }
+        }.onFailure {
+            synchronized(burstLock) {
+                burstFrames.clear()
+                isCollectingBurst = false
+            }
+            onCapturingChanged?.invoke(false)
+            onStatusMessage?.invoke("Lỗi chụp ảnh: ${it.localizedMessage}")
         }
     }
 
-    private fun processAndSaveCapturedPhoto(rawJpegBytes: ByteArray) {
+    private fun processAndSaveCapturedBurst(frames: List<ByteArray>) {
         val mode = currentMode
         val front = isFrontCamera
         val settings = currentSettings
@@ -663,8 +769,8 @@ class LunaCameraEngine(
                     HdrMode.OFF -> 0.0f
                 }
 
-                val processed = CanonPhotoProcessor.processJpeg(
-                    rawJpegBytes = rawJpegBytes,
+                val processed = CanonPhotoProcessor.processBurst(
+                    frames = frames,
                     options = CanonPhotoProcessor.ProcessOptions(
                         style = effectiveStyle,
                         deviceWarmthBias = profile.canonWarmthBias,
