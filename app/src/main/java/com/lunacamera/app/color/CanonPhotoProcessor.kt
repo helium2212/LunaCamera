@@ -1172,13 +1172,15 @@ object CanonPhotoProcessor {
                         val nr = (fY + 1.402f * fCr).toInt().coerceIn(0, 255)
                         val ng = (fY - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
                         val nb = (fY + 1.772f * fCb).toInt().coerceIn(0, 255)
-                        fullOut[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                        outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
+                }
+                synchronized(bitmap) {
+                    bitmap.setPixels(outBand, 0, w, 0, yStart, w, outBandH)
                 }
             }
         }
         jobs.awaitAll()
-        bitmap.setPixels(fullOut, 0, w, 0, 0, w, h)
     }
 
     private fun ensureMutable(bmp: Bitmap): Bitmap {

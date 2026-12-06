@@ -1313,8 +1313,8 @@ class LunaCameraEngine(
         val front = isFrontCamera
         val settings = currentSettings
         val bokehAperture = currentBokehAperture
-        val fx = lastFocusNormalizedX
-        val fy = lastFocusNormalizedY
+        val fx = lastFocusNormX
+        val fy = lastFocusNormY
         val wbOffset = wbShaderWarmthOffset(currentManual.whiteBalance)
         val hdrMode = currentManual.hdrMode
         val sensorTune = activeSensorTuning()
