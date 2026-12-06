@@ -29,7 +29,7 @@ data class SensorTuningProfile(
             return when (profile.tier) {
                 SupportedHardwareTier.GOOGLE_PIXEL_7A -> when {
                     isFrontCamera -> SensorTuningProfile(
-                        sensorIdLabel = "Sony IMX712 Front 13MP (1/3.06" f/2.2)",
+                        sensorIdLabel = "Sony IMX712 Front 13MP (1/3.06 inch f/2.2)",
                         lumaDenoiseScale = 1.08f,
                         chromaDenoiseScale = 1.18f,
                         photoSharpenScale = 0.76f, // Gentle on portrait skin
@@ -42,7 +42,7 @@ data class SensorTuningProfile(
                         videoHighlightRollBoost = 0.03f
                     )
                     isUltraWide -> SensorTuningProfile(
-                        sensorIdLabel = "Sony IMX712 Ultra-Wide 13MP (1/3.06" f/2.2)",
+                        sensorIdLabel = "Sony IMX712 Ultra-Wide 13MP (1/3.06 inch f/2.2)",
                         lumaDenoiseScale = 1.28f, // Compensate smaller 1/3.06" f/2.2 sensor
                         chromaDenoiseScale = 1.36f,
                         photoSharpenScale = 1.18f, // Crisp wide-angle edges matching IMX787
@@ -55,7 +55,7 @@ data class SensorTuningProfile(
                         videoHighlightRollBoost = 0.05f
                     )
                     else -> SensorTuningProfile(
-                        sensorIdLabel = "Sony IMX787 Main 64MP (1/1.73" 0.8µm f/1.89 OIS)",
+                        sensorIdLabel = "Sony IMX787 Main 64MP (1/1.73 inch 0.8µm f/1.89 OIS)",
                         lumaDenoiseScale = 0.82f, // Large 1/1.73" sensor -> preserve crisp micro-texture
                         chromaDenoiseScale = 0.92f,
                         photoSharpenScale = 0.94f,
@@ -84,7 +84,7 @@ data class SensorTuningProfile(
                         videoHighlightRollBoost = 0.05f
                     )
                     else -> SensorTuningProfile(
-                        sensorIdLabel = "Samsung ISOCELL S5KJN1 50MP (1/2.76" 0.64µm f/1.8)",
+                        sensorIdLabel = "Samsung ISOCELL S5KJN1 50MP (1/2.76 inch 0.64µm f/1.8)",
                         // S5KJN1 has 0.64um pixels on 1/2.76" -> stronger ISO-adaptive denoise + deeper HDR highlight protection
                         lumaDenoiseScale = 1.38f,
                         chromaDenoiseScale = 1.48f,
