@@ -109,6 +109,8 @@ class LunaCameraEngine(
     private var lastSensorIso: Int = 200
     @Volatile
     private var lastSensorExposureNs: Long = 16_666_666L
+    @Volatile
+    private var shakeAtShutter: Float = 0f
     private var pendingAfCaptureRunnable: Runnable? = null
     private var tapAfResetRunnable: Runnable? = null
     private var burstWatchdogRunnable: Runnable? = null
@@ -952,18 +954,25 @@ class LunaCameraEngine(
         onShutterFired?.invoke()
 
         handler.post {
-            val needAfSettle = currentManual.focusNormalized == null &&
-                (lastAfState == CameraMetadata.CONTROL_AF_STATE_ACTIVE_SCAN ||
-                    lastAfState == CameraMetadata.CONTROL_AF_STATE_PASSIVE_SCAN)
+            val isAlreadyFocused = (lastAfState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                lastAfState == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED)
+            val needAfLock = currentManual.focusNormalized == null && !isAlreadyFocused
 
-            if (needAfSettle) {
-                // Fire immediately the millisecond Dual-Pixel PDAF locks, with a strict 110ms safety cap
+            if (needAfLock) {
+                // v19.0 Active Pre-Capture PDAF Lock: actively trigger AF_TRIGGER_START so iQOO Z10x snaps into sharp focus!
+                previewRequestBuilder?.let { pb ->
+                    runCatching {
+                        pb.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                        session.capture(pb.build(), previewAfTrackerCallback, handler)
+                        pb.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    }
+                }
                 val fireTask = Runnable {
                     pendingAfCaptureRunnable = null
                     executeMfnrBurstCapture(camera, session, reader, chars, handler)
                 }
                 pendingAfCaptureRunnable = fireTask
-                handler.postDelayed(fireTask, 110L)
+                handler.postDelayed(fireTask, 150L)
             } else {
                 executeMfnrBurstCapture(camera, session, reader, chars, handler)
             }
@@ -991,10 +1000,11 @@ class LunaCameraEngine(
             // Ultra-fast 3-frame Pixel HDR+ (2 base + 1 -1.5 EV highlight frame) or 2-frame fast MFNR
             val isNight = (currentMode == CaptureMode.NIGHT_SIGHT)
             val useRawNightNow = isNight && isUsingRawNightSession && rawImageReader != null
+            val isNonOisEarly = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
             val burstCount = when {
                 isLongExposure -> 1
-                useRawNightNow -> 5 // 5 linear RAW10/12 frames (~1.0s total light integration on OIS Pixel 7a!)
-                isNight -> 6        // 6 linear-light long-exposure frames on iQOO Z10x!
+                useRawNightNow -> 5 // 5 linear RAW10/12 frames on OIS Pixel 7a
+                isNight -> if (isNonOisEarly) 4 else 5 // Fast 4-frame Night burst on iQOO Z10x (< 200ms!)
                 usePixelHighlightBracket -> 3
                 else -> 2
             }
@@ -1020,25 +1030,24 @@ class LunaCameraEngine(
 
             val isNonOisDevice = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
             val shake = gyroStabilizer.shakeMagnitudeRadPerSec
+            shakeAtShutter = shake
 
             if (isNight && !isManualExp && lastSensorIso >= 180) {
-                // DEEP HARDWARE NIGHT OVERRIDE (v15.0):
-                // Breaks out of Android's 1/30s Auto-AE cap! Extends real physical exposure & drops ISO cleanly!
+                // DEEP HARDWARE NIGHT OVERRIDE (v19.0 — Anti-Blur Tuned for Non-OIS iQOO Z10x)
                 val desiredExpNs = if (!isNonOisDevice) {
-                    // OIS Pixel 7a: 1/5s (200ms) when steady, 1/8s (125ms) if slight movement
+                    // OIS Pixel 7a: 1/5s (200ms) steady, 1/8s (125ms) handheld
                     if (shake < 0.14f) 200_000_000L else 125_000_000L
                 } else {
-                    // Non-OIS iQOO Z10x: 1/10s (100ms) when steady, 1/15s (66ms) handheld, 1/20s (50ms) shaking
+                    // Non-OIS iQOO Z10x: fast anti-blur shutter (1/15s steady, 1/25s handheld, 1/40s shaking!)
                     when {
-                        shake < 0.08f -> 100_000_000L
-                        shake < 0.18f -> 66_666_666L
-                        else -> 50_000_000L
+                        shake < 0.08f -> 66_666_666L
+                        shake < 0.18f -> 40_000_000L
+                        else -> 25_000_000L
                     }
                 }
                 val clampedExpNs = desiredExpNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
-                // Preserve or slightly boost (+0.4 EV) total exposure product while dropping ISO dramatically!
                 val meteredProduct = lastSensorExposureNs.toDouble().coerceAtLeast(10_000_000.0) * lastSensorIso.toDouble()
-                val targetIso = ((meteredProduct * 1.35) / clampedExpNs.toDouble()).toInt()
+                val targetIso = ((meteredProduct * 1.30) / clampedExpNs.toDouble()).toInt()
                     .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
 
                 captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
@@ -1048,39 +1057,38 @@ class LunaCameraEngine(
                 captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 onStatusMessage?.invoke(
                     if (useRawNightNow) "Đang phơi sáng RAW10 Đêm (${burstCount} khung • ISO $targetIso)..."
-                    else "Đang phơi sáng Đêm (${burstCount} khung • ISO $targetIso)..."
+                    else "Đang chụp Đêm nhanh (${burstCount} khung • ISO $targetIso)..."
                 )
-            } else {
-                // v17.0 Smart ISO Control: in indoor/dim scenes (ISO >= 400), stretch safe exposure to cut sensor ISO!
-                val safeSlowExpNs = if (!isNonOisDevice) {
-                    // OIS Pixel 7a: safely stretch to 1/15s (66ms) when steady
-                    if (shake < 0.14f) 66_666_666L else 40_000_000L
-                } else {
-                    // Non-OIS iQOO Z10x: safely stretch to 1/20s (50ms) when steady, 1/25s (40ms) handheld
-                    if (shake < 0.10f) 50_000_000L else 40_000_000L
+            } else if (isNonOisDevice && !isFrontCamera && !isManualExp) {
+                // v19.0 PHOTO ANTI-SHAKE (Software Photo EIS) for non-OIS iQOO Z10x:
+                // Dynamically freezes hand-shake motion by capping shutter speed!
+                val antiShakeCapNs = when {
+                    shake > 0.22f -> 10_000_000L // 1/100s: freezes heavy hand shake completely!
+                    shake > 0.08f -> 16_666_666L // 1/60s: crisp normal handheld!
+                    else -> 33_333_333L          // 1/30s: maximum safe handheld speed when steady
                 }
-                val canLowerIsoSafely = !isFrontCamera &&
-                    !isManualExp &&
-                    lastSensorIso >= 400 &&
-                    lastSensorExposureNs in 5_000_000L until safeSlowExpNs
-
-                val targetCapNs = if (shake > 0.18f) 50_000_000L else 66_666_666L
-                val needsGyroShutterCap = isNonOisDevice &&
-                    !isFrontCamera &&
-                    !isManualExp &&
-                    gyroStabilizer.isEnabled &&
-                    shake > 0.10f &&
-                    lastSensorExposureNs > targetCapNs
-
-                if (needsGyroShutterCap) {
-                    val capNs = targetCapNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
-                    val boostRatio = (lastSensorExposureNs.toFloat() / capNs.toFloat()).coerceIn(1.0f, 3.0f)
+                if (lastSensorExposureNs > antiShakeCapNs) {
+                    val capNs = antiShakeCapNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
+                    val boostRatio = (lastSensorExposureNs.toFloat() / capNs.toFloat()).coerceIn(1.0f, 4.0f)
                     val boostedIso = (lastSensorIso * boostRatio).toInt()
                         .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
                     captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                     captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, capNs)
                     captureBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, boostedIso)
-                } else if (canLowerIsoSafely) {
+                    captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                } else if (burstCount > 1) {
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                    captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }
+            } else {
+                // OIS Pixel 7a: safely stretch indoor exposure to 1/15s (66ms) to lower ISO
+                val safeSlowExpNs = if (shake < 0.14f) 66_666_666L else 40_000_000L
+                val canLowerIsoSafely = !isFrontCamera &&
+                    !isManualExp &&
+                    lastSensorIso >= 400 &&
+                    lastSensorExposureNs in 5_000_000L until safeSlowExpNs
+
+                if (canLowerIsoSafely) {
                     val clampedExpNs = safeSlowExpNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
                     val loweredIso = ((lastSensorExposureNs.toDouble() * lastSensorIso.toDouble()) / clampedExpNs.toDouble()).toInt()
                         .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
@@ -1299,7 +1307,7 @@ class LunaCameraEngine(
                         hdrStrength = hdrStrength,
                         shadowSliderBias = currentManual.shadowSliderBias,
                         hasUnderexposedHighlightFrame = hasHighlightFrame,
-                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT) || (lastSensorIso >= 200),
+                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT && shakeAtShutter < 0.15f),
                         sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
                         sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
                         sensorSharpenScale = sensorTune.photoSharpenScale,

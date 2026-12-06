@@ -572,7 +572,7 @@ class LunaGlVideoRenderer {
 
         val eis = gyroStabilizer
         val useEis = softwareEisEnabled && eis != null && eis.isEnabled
-        val eisZoom = if (useEis) 1.18f else 1.0f
+        val eisZoom = if (useEis) 1.22f else 1.0f
 
         Matrix.setIdentityM(outMvp, 0)
         if (useEis) {
@@ -604,7 +604,7 @@ class LunaGlVideoRenderer {
 
         val eis = gyroStabilizer
         val useEis = softwareEisEnabled && eis != null && eis.isEnabled
-        val eisZoom = if (useEis) 1.18f else 1.0f
+        val eisZoom = if (useEis) 1.22f else 1.0f
 
         Matrix.setIdentityM(outMvp, 0)
         if (useEis) {

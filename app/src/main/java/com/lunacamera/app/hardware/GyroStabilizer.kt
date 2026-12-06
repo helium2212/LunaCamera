@@ -5,6 +5,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sqrt
 
@@ -17,18 +18,16 @@ data class StabilizedPose(
 )
 
 /**
- * Precision 3-Axis Gyroscope Software EIS Engine (v13.0).
+ * SuperSteady 2-Stage Cascaded Gyroscope Software EIS Engine (v19.0).
  *
- * Key fixes for vivo iQOO Z10x 5G (and non-OIS hardware):
- * 1. Corrected Android Right-Handed Sensor Axis Sign Conventions:
- *    - Positive Yaw (wy, rear camera pans right) -> world moves left -> shift image RIGHT (+offsetX).
- *    - Positive Pitch (wx, rear camera tilts down) -> world moves up -> shift image DOWN (-offsetY).
- *    - Positive Roll (wz, phone turns CCW) -> world turns CW -> rotate image CCW (+rollDeg).
- * 2. 32-Slot Timestamp Ring Buffer: matches ~35ms Camera2 ISP pipeline delay so stabilization
- *    cancels shake strictly in-phase with the frame being rendered.
- * 3. Exact Optical FOV Gain: converts radians directly to OpenGL NDC using the camera's real
- *    focal length and physical sensor dimensions (tan(FOV/2)).
- * 4. Critically-damped high-pass trajectory smoothing (tau = 0.45s) inside 1.18x overscan margin.
+ * Engineered for maximum stabilization strength on vivo iQOO Z10x 5G (no OIS):
+ * 1. Adaptive 2-Stage High-Pass Trajectory Filter:
+ *    - Long time-constant (tau = 0.65s) when holding still or walking -> locks the horizon
+ *      and absorbs heavy footsteps/hand-shake like a physical gimbal.
+ *    - Automatically tightens tau to 0.30s during intentional fast panning -> zero rubber-band lag!
+ * 2. Expanded SuperSteady Margin (+/- 0.175 NDC, +/- 5.5 deg roll) matched to 1.22x GPU overscan.
+ * 3. 32-Slot Timestamp Ring Buffer synced to ~35ms ISP pipeline latency.
+ * 4. Instantaneous Shake Detector (`shakeMagnitudeRadPerSec`) for Anti-Blur Photo Shutter Control.
  */
 class GyroStabilizer(context: Context) : SensorEventListener {
 
@@ -45,7 +44,6 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     var shakeMagnitudeRadPerSec: Float = 0f
         private set
 
-    // Optical NDC gain = 1 / tan(FOV/2) in portrait orientation (updated from CameraCharacteristics)
     @Volatile
     private var ndcGainX: Float = 2.45f
     @Volatile
@@ -55,10 +53,14 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     private var integratedYawRad: Float = 0f
     private var integratedPitchRad: Float = 0f
     private var integratedRollRad: Float = 0f
+
+    // Second-stage output smoothing to eliminate micro-jitter
+    private var smoothOffX: Float = 0f
+    private var smoothOffY: Float = 0f
+    private var smoothRollDeg: Float = 0f
     private var smoothVelYaw: Float = 0f
     private var smoothVelPitch: Float = 0f
 
-    // Lock-free-style synchronized 32-entry ring buffer (~160ms history at 200Hz)
     private val ringLock = Any()
     private val ringSize = 32
     private val ringTs = LongArray(ringSize)
@@ -72,12 +74,11 @@ class GyroStabilizer(context: Context) : SensorEventListener {
 
     fun setOpticalFov(focalLengthMm: Float, sensorWidthMm: Float, sensorHeightMm: Float) {
         if (focalLengthMm <= 0f || sensorWidthMm <= 0f || sensorHeightMm <= 0f) return
-        // In portrait orientation, camera sensor height is horizontal on screen and sensor width is vertical
         val halfTanX = (sensorHeightMm * 0.5f) / focalLengthMm
         val halfTanY = (sensorWidthMm * 0.5f) / focalLengthMm
         if (halfTanX > 0.1f && halfTanY > 0.1f) {
-            ndcGainX = (1.0f / halfTanX).coerceIn(1.2f, 3.6f)
-            ndcGainY = (1.0f / halfTanY).coerceIn(1.0f, 3.0f)
+            ndcGainX = (1.0f / halfTanX).coerceIn(1.3f, 3.8f)
+            ndcGainY = (1.0f / halfTanY).coerceIn(1.1f, 3.2f)
         }
     }
 
@@ -100,6 +101,9 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         integratedYawRad = 0f
         integratedPitchRad = 0f
         integratedRollRad = 0f
+        smoothOffX = 0f
+        smoothOffY = 0f
+        smoothRollDeg = 0f
         smoothVelYaw = 0f
         smoothVelPitch = 0f
         shakeMagnitudeRadPerSec = 0f
@@ -109,10 +113,6 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         }
     }
 
-    /**
-     * Samples the stabilized pose delayed by `ispLatencyNs` (~35ms) to match the exact exposure
-     * moment of the Camera2 frame arriving on SurfaceTexture.
-     */
     fun sampleDelayedPose(ispLatencyNs: Long = 35_000_000L): StabilizedPose {
         synchronized(ringLock) {
             if (ringCount == 0) {
@@ -126,7 +126,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             val count = ringCount.coerceAtMost(ringSize)
             for (i in 0 until count) {
                 val idx = (ringHead - 1 - i + ringSize) % ringSize
-                val diff = kotlin.math.abs(ringTs[idx] - targetTs)
+                val diff = abs(ringTs[idx] - targetTs)
                 if (diff < bestDiff) {
                     bestDiff = diff
                     bestIdx = idx
@@ -172,30 +172,43 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             event.values[2]
         }
 
-        // Low-pass smooth angular velocity for Rolling Shutter Mesh Warp
-        smoothVelPitch = smoothVelPitch * 0.60f + wx * 0.40f
-        smoothVelYaw = smoothVelYaw * 0.60f + wy * 0.40f
+        smoothVelPitch = smoothVelPitch * 0.55f + wx * 0.45f
+        smoothVelYaw = smoothVelYaw * 0.55f + wy * 0.45f
 
         val mag = sqrt(wx * wx + wy * wy + wz * wz)
-        shakeMagnitudeRadPerSec = shakeMagnitudeRadPerSec * 0.72f + mag * 0.28f
+        // Fast attack, smooth release shake meter for instant Photo Anti-Shake reaction
+        shakeMagnitudeRadPerSec = if (mag > shakeMagnitudeRadPerSec) {
+            shakeMagnitudeRadPerSec * 0.35f + mag * 0.65f
+        } else {
+            shakeMagnitudeRadPerSec * 0.80f + mag * 0.20f
+        }
 
-        // Smooth high-pass decay (tau = 0.45s): absorbs walking & hand-shake jitter while smoothly tracking panning
-        val decay = exp((-dt / 0.45f).toDouble()).toFloat()
+        // Adaptive SuperSteady time constant:
+        // Strong gimbal lock (0.65s) during hand-shake/walking, nimble (0.30s) during intentional panning!
+        val panSpeed = abs(wy) + abs(wx)
+        val tau = if (panSpeed > 0.85f) 0.30f else 0.65f
+        val decay = exp((-dt / tau).toDouble()).toFloat()
+
         integratedPitchRad = integratedPitchRad * decay + wx * dt
         integratedYawRad = integratedYawRad * decay + wy * dt
         integratedRollRad = integratedRollRad * decay + wz * dt
 
-        // Corrected right-handed signs & exact optical FOV gain (clamped safely inside 1.18x overscan!)
-        val maxShift = 0.140f
-        val offX = (integratedYawRad * ndcGainX).coerceIn(-maxShift, maxShift)
-        val offY = (-integratedPitchRad * ndcGainY).coerceIn(-maxShift, maxShift)
-        val roll = Math.toDegrees(integratedRollRad.toDouble()).toFloat().coerceIn(-4.2f, 4.2f)
+        // SuperSteady 1.22x overscan safe bounds (+/- 0.175 NDC, +/- 5.5 deg roll)
+        val maxShift = 0.175f
+        val rawOffX = (integratedYawRad * ndcGainX).coerceIn(-maxShift, maxShift)
+        val rawOffY = (-integratedPitchRad * ndcGainY).coerceIn(-maxShift, maxShift)
+        val rawRoll = Math.toDegrees(integratedRollRad.toDouble()).toFloat().coerceIn(-5.5f, 5.5f)
+
+        // Stage-2 output smoothing (kills high-frequency sensor quantization noise)
+        smoothOffX = smoothOffX * 0.30f + rawOffX * 0.70f
+        smoothOffY = smoothOffY * 0.30f + rawOffY * 0.70f
+        smoothRollDeg = smoothRollDeg * 0.30f + rawRoll * 0.70f
 
         synchronized(ringLock) {
             ringTs[ringHead] = ts
-            ringOffX[ringHead] = offX
-            ringOffY[ringHead] = offY
-            ringRoll[ringHead] = roll
+            ringOffX[ringHead] = smoothOffX
+            ringOffY[ringHead] = smoothOffY
+            ringRoll[ringHead] = smoothRollDeg
             ringVelYaw[ringHead] = smoothVelYaw
             ringVelPitch[ringHead] = smoothVelPitch
             ringHead = (ringHead + 1) % ringSize

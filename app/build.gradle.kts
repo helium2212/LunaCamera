@@ -12,8 +12,8 @@ android {
         applicationId = "com.lunacamera.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 22
-        versionName = "18.0.0-balanced-hybrid"
+        versionCode = 23
+        versionName = "19.0.0-super-eis-fast-af"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
