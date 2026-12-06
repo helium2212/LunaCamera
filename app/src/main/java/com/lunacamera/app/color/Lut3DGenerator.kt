@@ -22,7 +22,7 @@ object Lut3DGenerator {
     const val LUT_SIZE = 17
 
     fun create3DLutTexture(modeId: Int): Int {
-        val data = ByteBuffer.allocateDirect(LUT_SIZE * LUT_SIZE * LUT_SIZE * 3)
+        val data = ByteBuffer.allocateDirect(LUT_SIZE * LUT_SIZE * LUT_SIZE * 4)
         val invMax = 1f / (LUT_SIZE - 1).toFloat()
 
         for (bIdx in 0 until LUT_SIZE) {
@@ -35,6 +35,7 @@ object Lut3DGenerator {
                     data.put((rOut * 255f + 0.5f).toInt().coerceIn(0, 255).toByte())
                     data.put((gOut * 255f + 0.5f).toInt().coerceIn(0, 255).toByte())
                     data.put((bOut * 255f + 0.5f).toInt().coerceIn(0, 255).toByte())
+                    data.put(255.toByte())
                 }
             }
         }
@@ -49,16 +50,16 @@ object Lut3DGenerator {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
         GLES30.glTexImage3D(
             GLES30.GL_TEXTURE_3D,
             0,
-            GLES30.GL_RGB8,
+            GLES30.GL_RGBA8,
             LUT_SIZE,
             LUT_SIZE,
             LUT_SIZE,
             0,
-            GLES30.GL_RGB,
+            GLES30.GL_RGBA,
             GLES30.GL_UNSIGNED_BYTE,
             data
         )

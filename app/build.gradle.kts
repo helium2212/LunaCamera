@@ -12,8 +12,8 @@ android {
         applicationId = "com.lunacamera.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 14
-        versionName = "12.0.0-tdd-pro"
+        versionCode = 15
+        versionName = "12.1.0-fix-black-screen"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

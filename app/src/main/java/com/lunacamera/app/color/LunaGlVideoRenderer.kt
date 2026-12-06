@@ -64,7 +64,9 @@ class LunaGlVideoRenderer {
     private var uTexelSizeLoc: Int = -1
     private var uCinemaBarsLoc: Int = -1
     private var uRollingSkewLoc: Int = -1
+    private var uSTextureLoc: Int = -1
     private var uLutTexLoc: Int = -1
+    private var lut3DSupported: Boolean = false
     private val lutTextureIds = IntArray(5)
 
     private val texMatrix = FloatArray(16)
@@ -368,17 +370,19 @@ class LunaGlVideoRenderer {
     }
 
     private fun initGlProgram() {
-        val vs = compileShader(GLES30.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-        programId = GLES30.glCreateProgram()
-        GLES30.glAttachShader(programId, vs)
-        GLES30.glAttachShader(programId, fs)
-        GLES30.glLinkProgram(programId)
-        GLES30.glDeleteShader(vs)
-        GLES30.glDeleteShader(fs)
+        // Try primary shader with GL_TEXTURE_3D 3D LUT; fall back cleanly to 2D-only shader if GPU rejects 3D LUT
+        val primaryProg = buildLinkedProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        if (primaryProg != 0) {
+            programId = primaryProg
+            lut3DSupported = true
+        } else {
+            programId = buildLinkedProgram(VERTEX_SHADER, FALLBACK_FRAGMENT_SHADER)
+            lut3DSupported = false
+        }
 
         uTexMatrixLoc = GLES30.glGetUniformLocation(programId, "uTexMatrix")
         uMvpMatrixLoc = GLES30.glGetUniformLocation(programId, "uMvpMatrix")
+        uSTextureLoc = GLES30.glGetUniformLocation(programId, "sTexture")
         uModeLoc = GLES30.glGetUniformLocation(programId, "uMode")
         uWarmthLoc = GLES30.glGetUniformLocation(programId, "uWarmth")
         uTintLoc = GLES30.glGetUniformLocation(programId, "uTint")
@@ -391,15 +395,47 @@ class LunaGlVideoRenderer {
         uCinemaBarsLoc = GLES30.glGetUniformLocation(programId, "uCinemaBars")
         uRollingSkewLoc = GLES30.glGetUniformLocation(programId, "uRollingSkew")
         uLutTexLoc = GLES30.glGetUniformLocation(programId, "sLut3D")
-        for (m in 0 until lutTextureIds.size) {
-            lutTextureIds[m] = Lut3DGenerator.create3DLutTexture(m)
+        if (lut3DSupported && uLutTexLoc >= 0) {
+            for (m in 0 until lutTextureIds.size) {
+                lutTextureIds[m] = Lut3DGenerator.create3DLutTexture(m)
+            }
         }
+    }
+
+    private fun buildLinkedProgram(vsSrc: String, fsSrc: String): Int {
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSrc)
+        if (vs == 0) return 0
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSrc)
+        if (fs == 0) {
+            GLES30.glDeleteShader(vs)
+            return 0
+        }
+        val prog = GLES30.glCreateProgram()
+        GLES30.glAttachShader(prog, vs)
+        GLES30.glAttachShader(prog, fs)
+        GLES30.glLinkProgram(prog)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
+
+        val linkStatus = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            GLES30.glDeleteProgram(prog)
+            return 0
+        }
+        return prog
     }
 
     private fun compileShader(type: Int, src: String): Int {
         val shader = GLES30.glCreateShader(type)
         GLES30.glShaderSource(shader, src)
         GLES30.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
         return shader
     }
 
@@ -529,9 +565,11 @@ class LunaGlVideoRenderer {
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
+        if (programId == 0) return
         GLES30.glUseProgram(programId)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        if (uSTextureLoc >= 0) GLES30.glUniform1i(uSTextureLoc, 0)
 
         GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
         GLES30.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, mvpMatrix, 0)
@@ -558,11 +596,14 @@ class LunaGlVideoRenderer {
             GLES30.glUniform2f(uRollingSkewLoc, 0.0f, 0.0f)
         }
 
-        // Bind hardware-interpolated 17x17x17 3D LUT on GL_TEXTURE1 (TDD Section 8.2)
-        val lutIdx = params.modeId.coerceIn(0, lutTextureIds.lastIndex)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureIds[lutIdx])
-        GLES30.glUniform1i(uLutTexLoc, 1)
+        if (lut3DSupported && uLutTexLoc >= 0) {
+            val lutIdx = params.modeId.coerceIn(0, lutTextureIds.lastIndex)
+            if (lutTextureIds[lutIdx] != 0) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureIds[lutIdx])
+                GLES30.glUniform1i(uLutTexLoc, 1)
+            }
+        }
 
         vertexBuffer.position(0)
         GLES30.glEnableVertexAttribArray(0)
@@ -609,6 +650,7 @@ void main() {
         private const val FRAGMENT_SHADER = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
+precision mediump sampler3D;
 
 in vec2 vTexCoord;
 in vec2 vRawUv;
@@ -625,7 +667,7 @@ uniform float uHighlightRoll;
 uniform float uSharpen;
 uniform vec2 uTexelSize;
 uniform float uCinemaBars;
-uniform sampler3D sLut3D;
+uniform lowp sampler3D sLut3D;
 
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -748,6 +790,17 @@ void main() {
     vec3 lutCol = texture(sLut3D, lutCoord).rgb;
     col = mix(col, lutCol, 0.55);
     fragColor = vec4(col, 1.0);
+}
+"""
+
+        private const val FALLBACK_FRAGMENT_SHADER = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+in vec2 vTexCoord;
+out vec4 fragColor;
+uniform samplerExternalOES sTexture;
+void main() {
+    fragColor = vec4(texture(sTexture, vTexCoord).rgb, 1.0);
 }
 """
     }
