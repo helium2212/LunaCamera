@@ -133,17 +133,17 @@ object SmartAwbEngine {
 
         // Preserve Canon natural warmth & skin ambiance (partial correction strength)
         val strength = when {
-            isPortraitMode -> 0.40f
-            isIqooMediaTek -> 0.58f // Stronger green/cyan neutralization on Dimensity/OriginOS
-            else -> 0.46f
+            isPortraitMode -> 0.48f
+            isIqooMediaTek -> 0.68f // Stronger green/cyan & tungsten neutralization on Dimensity/OriginOS
+            else -> 0.58f
         }
 
         // Normalize around green = 1.0 so overall brightness stays untouched
         val normR = (estR / estG.coerceAtLeast(0.5)).toFloat()
         val normB = (estB / estG.coerceAtLeast(0.5)).toFloat()
 
-        val finalR = (1.0f + (normR - 1.0f) * strength).coerceIn(0.90f, 1.13f)
-        val finalB = (1.0f + (normB - 1.0f) * strength).coerceIn(0.90f, 1.12f)
+        val finalR = (1.0f + (normR - 1.0f) * strength).coerceIn(0.86f, 1.18f)
+        val finalB = (1.0f + (normB - 1.0f) * strength).coerceIn(0.86f, 1.16f)
         // Subtle green tint neutralization if scene had fluorescent green cast
         val greenCast = (estG - (estR + estB) * 0.5).toFloat()
         val finalG = (1.0f + (greenCast * 0.25f)).coerceIn(0.96f, 1.02f)

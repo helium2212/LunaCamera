@@ -69,7 +69,7 @@ class SmartAutofocusController {
     ): MeteringRectangle? {
         if (isUserTapLocked || faces.isNullOrEmpty() || activeArray == null) return null
         val now = System.currentTimeMillis()
-        if (now - lastFaceUpdateMs < 450L) return null
+        if (now - lastFaceUpdateMs < 280L) return null
 
         val primary = faces.maxByOrNull { f ->
             val b = f.bounds
@@ -83,8 +83,8 @@ class SmartAutofocusController {
         val cy = bounds.centerY().coerceIn(activeArray.top, activeArray.bottom)
 
         // Hysteresis: only update ISP AF/AE region if face shifted > 4.5% of sensor dimension
-        val moveThreshX = (activeArray.width() * 0.045f).toInt().coerceAtLeast(16)
-        val moveThreshY = (activeArray.height() * 0.045f).toInt().coerceAtLeast(16)
+        val moveThreshX = (activeArray.width() * 0.030f).toInt().coerceAtLeast(16)
+        val moveThreshY = (activeArray.height() * 0.030f).toInt().coerceAtLeast(16)
         if (lastFaceCenterX >= 0 &&
             abs(cx - lastFaceCenterX) < moveThreshX &&
             abs(cy - lastFaceCenterY) < moveThreshY

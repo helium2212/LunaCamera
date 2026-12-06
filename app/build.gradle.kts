@@ -12,8 +12,8 @@ android {
         applicationId = "com.lunacamera.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "16.0.0-turbo-save"
+        versionCode = 21
+        versionName = "17.0.0-ai-denoise-sharp"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -69,6 +69,7 @@ dependencies {
 
     // Bundled offline AI Subject/Portrait Segmentation (Works 100% offline on both Pixel 7a and China OriginOS 5!)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.google.mlkit:face-detection:16.1.7")
 
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)

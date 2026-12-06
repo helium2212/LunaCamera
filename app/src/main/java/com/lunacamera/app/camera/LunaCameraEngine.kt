@@ -311,10 +311,15 @@ class LunaCameraEngine(
                 shadowSliderOffset = currentManual.shadowSliderBias * 0.45f,
                 sensorCasScale = sensorTune.videoCasScale,
                 sensorHighlightRollBoost = sensorTune.videoHighlightRollBoost,
-                videoDenoiseStrength = if (lastSensorIso >= 500) 0.42f else if (lastSensorIso >= 250) 0.18f else 0.0f,
+                videoDenoiseStrength = when {
+                    lastSensorIso >= 500 -> 0.54f
+                    lastSensorIso >= 180 -> 0.30f
+                    else -> 0.10f
+                },
                 temporal3dnrStrength = when {
-                    currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO -> 0.68f
-                    lastSensorIso >= 450 -> 0.48f
+                    currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO -> 0.74f
+                    lastSensorIso >= 450 -> 0.58f
+                    lastSensorIso >= 220 -> 0.40f
                     else -> 0.0f
                 }
             )
@@ -1062,6 +1067,19 @@ class LunaCameraEngine(
                     else "Đang phơi sáng Đêm (${burstCount} khung • ISO $targetIso)..."
                 )
             } else {
+                // v17.0 Smart ISO Control: in indoor/dim scenes (ISO >= 400), stretch safe exposure to cut sensor ISO!
+                val safeSlowExpNs = if (!isNonOisDevice) {
+                    // OIS Pixel 7a: safely stretch to 1/15s (66ms) when steady
+                    if (shake < 0.14f) 66_666_666L else 40_000_000L
+                } else {
+                    // Non-OIS iQOO Z10x: safely stretch to 1/20s (50ms) when steady, 1/25s (40ms) handheld
+                    if (shake < 0.10f) 50_000_000L else 40_000_000L
+                }
+                val canLowerIsoSafely = !isFrontCamera &&
+                    !isManualExp &&
+                    lastSensorIso >= 400 &&
+                    lastSensorExposureNs in 5_000_000L until safeSlowExpNs
+
                 val targetCapNs = if (shake > 0.18f) 50_000_000L else 66_666_666L
                 val needsGyroShutterCap = isNonOisDevice &&
                     !isFrontCamera &&
@@ -1078,6 +1096,14 @@ class LunaCameraEngine(
                     captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                     captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, capNs)
                     captureBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, boostedIso)
+                } else if (canLowerIsoSafely) {
+                    val clampedExpNs = safeSlowExpNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
+                    val loweredIso = ((lastSensorExposureNs.toDouble() * lastSensorIso.toDouble()) / clampedExpNs.toDouble()).toInt()
+                        .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
+                    captureBuilder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    captureBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExpNs)
+                    captureBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, loweredIso)
+                    captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 } else if (burstCount > 1 && !isManualExp) {
                     captureBuilder.set(CaptureRequest.CONTROL_AE_LOCK, true)
                     captureBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
@@ -1289,7 +1315,7 @@ class LunaCameraEngine(
                         hdrStrength = hdrStrength,
                         shadowSliderBias = currentManual.shadowSliderBias,
                         hasUnderexposedHighlightFrame = hasHighlightFrame,
-                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT) || (lastSensorIso >= 320),
+                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT) || (lastSensorIso >= 200),
                         sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
                         sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
                         sensorSharpenScale = sensorTune.photoSharpenScale,

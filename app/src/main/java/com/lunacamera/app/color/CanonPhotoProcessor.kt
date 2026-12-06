@@ -151,7 +151,7 @@ object CanonPhotoProcessor {
                     val scale = sqrt(16_000_000.0 / pixels.toDouble())
                     val tw = (bitmap.width * scale).roundToInt().coerceAtLeast(1200)
                     val th = (bitmap.height * scale).roundToInt().coerceAtLeast(1200)
-                    val resampled = fastNativePixelBin12Mp(bitmap, tw, th)
+                    val resampled = LanczosSuperRes.resampleParallel(bitmap, tw, th)
                     if (resampled !== bitmap) {
                         bitmap.recycle()
                         bitmap = resampled
@@ -268,7 +268,7 @@ object CanonPhotoProcessor {
                 val scale = sqrt(target16MpPixels / pixels.toDouble())
                 val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1200)
                 val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1200)
-                val resampled = fastNativePixelBin12Mp(bitmap, targetW, targetH)
+                val resampled = LanczosSuperRes.resampleParallel(bitmap, targetW, targetH)
                 if (resampled !== bitmap) {
                     bitmap.recycle()
                     bitmap = resampled
@@ -314,6 +314,9 @@ object CanonPhotoProcessor {
             sensorDehazeScale = options.sensorDehazeScale,
             isNightMode = isLowLight
         )
+
+        // Stage 4.5: Google ML Kit Offline AI Face Real-Tone & Eye Micro-Sharpening
+        GoogleAiFaceEnhancer.enhanceFacesInPlace(bitmap)
 
         // Stage 5: Offline AI Subject Segmentation Portrait / Optical Bokeh
         if (options.applyBokehBlur || options.applyPortraitEnhancement) {
@@ -1213,11 +1216,11 @@ object CanonPhotoProcessor {
         val clarityAmount = ((if (portraitBoost) 0.14f else 0.22f) * sensorClarityScale).coerceIn(0.08f, 0.30f)
         // Post-denoise edge sharpening scaled gracefully with ISO
         val baseSharpen = when {
-            portraitBoost -> 0.30f
-            isNightMode -> 0.44f
-            else -> 0.56f
+            portraitBoost -> 0.34f
+            isNightMode -> 0.50f
+            else -> 0.64f
         }
-        val sharpenAmount = (baseSharpen * sensorSharpenScale).coerceIn(0.18f, 0.72f)
+        val sharpenAmount = (baseSharpen * sensorSharpenScale).coerceIn(0.22f, 0.80f)
         val sharpenNoiseGate = if (capturedIso > 600) 9 else 5
 
         val jobs = (0 until cores).map { band ->

@@ -42,13 +42,13 @@ object MultiScaleGuidedDenoiser {
 
         // Base guided variance epsilon (noise variance in [0..255]^2 units)
         val rawNoiseStd = when {
-            effIso <= 150 -> 5.5f
-            effIso <= 320 -> 8.5f
-            effIso <= 640 -> 12.5f
-            effIso <= 1200 -> 17.5f
-            else -> 22.5f
+            effIso <= 150 -> 7.0f
+            effIso <= 320 -> 11.0f
+            effIso <= 640 -> 15.5f
+            effIso <= 1200 -> 21.0f
+            else -> 26.5f
         }
-        val noiseStd = (rawNoiseStd * lumaScale * (if (isNightMode) 1.22f else 1.0f)).coerceIn(4.0f, 26.0f)
+        val noiseStd = (rawNoiseStd * lumaScale * (if (isNightMode) 1.28f else 1.08f)).coerceIn(5.0f, 32.0f)
         val baseEps = noiseStd * noiseStd
         val chromaEdgeThresh = (18f + (effIso / 40f) * chromaScale).coerceIn(18f, 52f)
         val runCoarseChroma = (effIso >= 160 || isNightMode)
@@ -169,6 +169,8 @@ object MultiScaleGuidedDenoiser {
                     val rowC = ly * w
                     val rowU = max(0, ly - 1) * w
                     val rowD = min(readH - 1, ly + 1) * w
+                    val rowU2 = max(0, ly - 2) * w
+                    val rowD2 = min(readH - 1, ly + 2) * w
                     val outOff = (y - yStart) * w
                     val hy = if (halfH > 0) (ly / 2).coerceIn(0, halfH - 1) else 0
                     val hRow = hy * halfW
@@ -190,8 +192,16 @@ object MultiScaleGuidedDenoiser {
                         val y7 = yPlane[rowD + x]
                         val y8 = yPlane[rowD + x + 1]
 
-                        val meanY = (y0 + y1 + y2 + y3 + cy + y5 + y6 + y7 + y8) * (1f / 9f)
-                        val meanY2 = (y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3 + cy * cy + y5 * y5 + y6 * y6 + y7 * y7 + y8 * y8) * (1f / 9f)
+                        val xl2 = max(0, x - 2)
+                        val xr2 = min(w - 1, x + 2)
+                        val yL2 = yPlane[rowC + xl2]
+                        val yR2 = yPlane[rowC + xr2]
+                        val yU2 = yPlane[rowU2 + x]
+                        val yD2 = yPlane[rowD2 + x]
+                        // 13-tap 5x5 star-box Guided Filter: stronger flat-area denoising with razor-sharp edge preservation!
+                        val meanY = (y0 + y1 + y2 + y3 + cy + y5 + y6 + y7 + y8 + yL2 + yR2 + yU2 + yD2) * (1f / 13f)
+                        val meanY2 = (y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3 + cy * cy + y5 * y5 + y6 * y6 + y7 * y7 + y8 * y8 +
+                            yL2 * yL2 + yR2 * yR2 + yU2 * yU2 + yD2 * yD2) * (1f / 13f)
                         val localVar = (meanY2 - meanY * meanY).coerceAtLeast(0f)
 
                         // Shadow-adaptive noise variance: dark pixels carry higher Poisson shot noise
