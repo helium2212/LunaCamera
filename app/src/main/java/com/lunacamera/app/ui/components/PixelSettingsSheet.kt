@@ -125,7 +125,7 @@ fun PixelSettingsSheet(
                 )
                 topo?.let {
                     Text(
-                        text = "Độ phân giải MAX HAL: ${it.mainFullResSize.width} × ${it.mainFullResSize.height}",
+                        text = "Độ phân giải MAX HAL: ${it.mainFullResSize.width} × ${it.mainFullResSize.height} • Khẩu độ gốc f/${"%.1f".format(it.widestPhysicalAperture)}",
                         color = PixelColors.MutedText,
                         fontSize = 12.sp
                     )

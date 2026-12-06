@@ -91,6 +91,8 @@ class LunaCameraEngine(
     private var lastAfState: Int = CameraMetadata.CONTROL_AF_STATE_INACTIVE
     @Volatile
     private var lastSensorIso: Int = 200
+    private var pendingAfCaptureRunnable: Runnable? = null
+    private var tapAfResetRunnable: Runnable? = null
 
     var onStatusMessage: ((String) -> Unit)? = null
     var onMediaSaved: ((Uri) -> Unit)? = null
@@ -223,23 +225,35 @@ class LunaCameraEngine(
 
         handler.post {
             runCatching {
+                tapAfResetRunnable?.let { handler.removeCallbacks(it) }
                 if (currentManual.focusNormalized == null) {
                     builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
                     builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
                     builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
                 }
                 builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
-                session.capture(builder.build(), null, handler)
+                session.capture(builder.build(), previewAfTrackerCallback, handler)
 
+                // Keep AF_MODE_AUTO active so Dual-Pixel PDAF locks cleanly, then return to CAF after 750ms
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), previewAfTrackerCallback, handler)
+
                 if (currentManual.focusNormalized == null) {
-                    builder.set(
-                        CaptureRequest.CONTROL_AF_MODE,
-                        if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                        else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                    )
+                    val resetTask = Runnable {
+                        runCatching {
+                            val activeSession = captureSession ?: return@Runnable
+                            val activeBuilder = previewRequestBuilder ?: return@Runnable
+                            activeBuilder.set(
+                                CaptureRequest.CONTROL_AF_MODE,
+                                if (currentMode == CaptureMode.VIDEO) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                            )
+                            activeSession.setRepeatingRequest(activeBuilder.build(), previewAfTrackerCallback, handler)
+                        }
+                    }
+                    tapAfResetRunnable = resetTask
+                    handler.postDelayed(resetTask, 750L)
                 }
-                session.setRepeatingRequest(builder.build(), null, handler)
             }
         }
     }
@@ -435,8 +449,18 @@ class LunaCameraEngine(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
-            result.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE)?.let {
-                lastAfState = it
+            result.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE)?.let { state ->
+                lastAfState = state
+                if (state == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    state == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                ) {
+                    val pending = pendingAfCaptureRunnable
+                    if (pending != null) {
+                        pendingAfCaptureRunnable = null
+                        cameraHandler?.removeCallbacks(pending)
+                        cameraHandler?.post(pending)
+                    }
+                }
             }
             result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)?.let {
                 if (it > 0) lastSensorIso = it
@@ -486,6 +510,20 @@ class LunaCameraEngine(
         val manualExposureActive = currentManual.isoValue != null || currentManual.shutterSpeedNs != null
         val wantHwHdr = currentManual.hdrMode == HdrMode.ON && !manualExposureActive
         val sceneModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES) ?: IntArray(0)
+
+        // 0. Hardware Widest Physical Aperture (f/1.89 Pixel 7a, f/1.8 iQOO Z10x) & Face-Priority PDAF
+        val availApertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES) ?: FloatArray(0)
+        if (availApertures.isNotEmpty()) {
+            builder.set(CaptureRequest.LENS_APERTURE, topology.widestPhysicalAperture)
+        }
+        val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: IntArray(0)
+        if (!isStillCapture && faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)) {
+            builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
+        }
+        if (!isStillCapture) {
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+        }
 
         // 1. Hardware HDR Scene Mode + High-Quality Tonemap
         if (wantHwHdr && sceneModes.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR)) {
@@ -681,10 +719,13 @@ class LunaCameraEngine(
                     lastAfState == CameraMetadata.CONTROL_AF_STATE_PASSIVE_SCAN)
 
             if (needAfSettle) {
-                // Give lens 180ms to finish focusing so photo is razor sharp instead of blurry
-                handler.postDelayed({
+                // Fire immediately the millisecond Dual-Pixel PDAF locks, with a strict 110ms safety cap
+                val fireTask = Runnable {
+                    pendingAfCaptureRunnable = null
                     executeMfnrBurstCapture(camera, session, reader, chars, handler)
-                }, 180L)
+                }
+                pendingAfCaptureRunnable = fireTask
+                handler.postDelayed(fireTask, 110L)
             } else {
                 executeMfnrBurstCapture(camera, session, reader, chars, handler)
             }
@@ -703,13 +744,19 @@ class LunaCameraEngine(
             // Use 1 frame on 64MP/50MP MAX or manual long-exposure (> 1/15s) to stay fast & RAM-safe
             val isLongExposure = (currentManual.shutterSpeedNs ?: 0L) > 66_000_000L
             val isManualExp = currentManual.isoValue != null || currentManual.shutterSpeedNs != null
+            val usePixelHighlightBracket = (
+                !isLongExposure &&
+                    currentMode != CaptureMode.FULL_RES_UNCROPPED &&
+                    currentManual.hdrMode == HdrMode.ON &&
+                    !isManualExp
+                )
+            // Ultra-fast 3-frame Pixel HDR+ (2 base + 1 -1.5 EV highlight frame) or 2-frame fast MFNR
             val burstCount = when {
                 isLongExposure -> 1
                 currentMode == CaptureMode.FULL_RES_UNCROPPED -> 1
-                else -> 4
+                usePixelHighlightBracket -> 3
+                else -> 2
             }
-            // Google Pixel HDR+ Enhanced: 3 base frames (clean SNR) + 1 underexposed (-1.5 EV) highlight-recovery frame!
-            val usePixelHighlightBracket = (burstCount == 4 && currentManual.hdrMode == HdrMode.ON && !isManualExp)
 
             synchronized(burstLock) {
                 burstFrames.clear()
@@ -747,7 +794,7 @@ class LunaCameraEngine(
                     darkBuilder.set(CaptureRequest.CONTROL_AE_LOCK, false)
                     darkBuilder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
                     darkBuilder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, underEv)
-                    listOf(baseRequest, baseRequest, baseRequest, darkBuilder.build())
+                    listOf(baseRequest, baseRequest, darkBuilder.build())
                 } else {
                     List(burstCount) { baseRequest }
                 }
@@ -833,7 +880,7 @@ class LunaCameraEngine(
                         mirrorHorizontal = (front && settings.mirrorFrontPhoto),
                         focusPointNormalizedX = fx,
                         focusPointNormalizedY = fy,
-                        jpegQuality = 95
+                        jpegQuality = 93
                     )
                 )
 

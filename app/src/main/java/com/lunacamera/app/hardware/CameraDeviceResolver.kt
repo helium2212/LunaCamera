@@ -28,6 +28,7 @@ data class ResolvedCameraTopology(
     val supports4k60: Boolean,
     val supports1080p60: Boolean,
     val mainSensorFocalLengthMm: Float,
+    val widestPhysicalAperture: Float,
     val isoRange: Range<Int>,
     val exposureTimeRangeNs: Range<Long>,
     val minFocusDistance: Float,
@@ -125,6 +126,7 @@ object CameraDeviceResolver {
         val evRange = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
         val evStep = mainChars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.25f
         val focalLen = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
+        val widestAperture = mainChars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.minOrNull() ?: 1.8f
 
         return ResolvedCameraTopology(
             mainBackCameraId = mainBackId,
@@ -143,6 +145,7 @@ object CameraDeviceResolver {
             supports4k60 = supports4k60,
             supports1080p60 = supports1080p60,
             mainSensorFocalLengthMm = focalLen,
+            widestPhysicalAperture = widestAperture,
             isoRange = isoRange,
             exposureTimeRangeNs = expRange,
             minFocusDistance = minFocus,

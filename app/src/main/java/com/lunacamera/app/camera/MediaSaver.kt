@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import java.io.BufferedOutputStream
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -48,7 +49,7 @@ object MediaSaver {
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                FileOutputStream(pfd.fileDescriptor).use { out ->
+                BufferedOutputStream(FileOutputStream(pfd.fileDescriptor), 131072).use { out ->
                     out.write(jpegBytes)
                     out.flush()
                 }

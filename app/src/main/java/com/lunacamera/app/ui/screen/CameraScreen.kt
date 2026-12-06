@@ -164,36 +164,60 @@ fun CameraScreen(
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
             ) {
-                // Portrait/Bokeh Aperture f-stop pill
+                // Portrait/Bokeh Optical Aperture Control (Quick f-stop presets + smooth slider)
                 if ((uiState.currentMode == CaptureMode.BOKEH || uiState.currentMode == CaptureMode.PORTRAIT) && !uiState.showProTray) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .padding(horizontal = 32.dp, vertical = 6.dp)
+                            .padding(horizontal = 24.dp, vertical = 6.dp)
                             .clip(RoundedCornerShape(22.dp))
                             .background(PixelColors.PillGlass)
-                            .padding(horizontal = 14.dp, vertical = 2.dp)
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
-                        Text(
-                            text = "f/${"%.1f".format(uiState.bokehApertureValue)}",
-                            color = PixelColors.PixelAmber,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Slider(
-                            value = uiState.bokehApertureValue,
-                            onValueChange = viewModel::setBokehAperture,
-                            valueRange = 1.4f..5.6f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = PixelColors.PixelAmber,
-                                activeTrackColor = PixelColors.PixelAmber,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(28.dp)
-                                .padding(start = 8.dp)
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf(1.4f, 2.0f, 2.8f, 4.0f).forEach { fStop ->
+                                val active = kotlin.math.abs(uiState.bokehApertureValue - fStop) < 0.2f
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (active) PixelColors.PixelAmber else PixelColors.SurfaceContainerHigh)
+                                        .clickable { viewModel.setBokehAperture(fStop) }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "f/${"%.1f".format(fStop)}",
+                                        color = if (active) Color.Black else PixelColors.OnSurface,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "f/${"%.1f".format(uiState.bokehApertureValue)}",
+                                color = PixelColors.PixelAmber,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Slider(
+                                value = uiState.bokehApertureValue,
+                                onValueChange = viewModel::setBokehAperture,
+                                valueRange = 1.4f..5.6f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = PixelColors.PixelAmber,
+                                    activeTrackColor = PixelColors.PixelAmber,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .padding(start = 8.dp)
+                            )
+                        }
                     }
                 }
 
