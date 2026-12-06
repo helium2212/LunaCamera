@@ -33,6 +33,12 @@ enum class FlashMode(val label: String) {
     OFF("TẮT")
 }
 
+enum class HdrMode(val label: String) {
+    AUTO("AUTO"),
+    ON("BẬT"),
+    OFF("TẮT")
+}
+
 enum class LumiaDialType(val shortCode: String, val fullName: String) {
     WB("WB", "Cân bằng trắng"),
     FOCUS("MF", "Lấy nét"),
@@ -51,11 +57,12 @@ enum class WhiteBalanceOption(val label: String, val kelvin: Int?) {
 
 data class ManualControlsState(
     val flashMode: FlashMode = FlashMode.AUTO,
+    val hdrMode: HdrMode = HdrMode.AUTO,
     val whiteBalance: WhiteBalanceOption = WhiteBalanceOption.AUTO,
-    val focusNormalized: Float? = null, // null = Auto Focus, 0f = Infinity .. 1f = Macro
-    val isoValue: Int? = null,          // null = Auto ISO
-    val shutterSpeedNs: Long? = null,   // null = Auto Shutter
-    val evCompensationSteps: Int = 0    // 0 = 0.0 EV
+    val focusNormalized: Float? = null,
+    val isoValue: Int? = null,
+    val shutterSpeedNs: Long? = null,
+    val evCompensationSteps: Int = 0
 ) {
     val isAnyManualActive: Boolean
         get() = whiteBalance != WhiteBalanceOption.AUTO ||
@@ -94,6 +101,7 @@ data class CameraUiState(
     ),
     val currentMode: CaptureMode = CaptureMode.PHOTO_12MP,
     val isFrontCamera: Boolean = false,
+    val deviceOrientationDeg: Int = 0, // 0, 90, 180, 270 from OrientationEventListener
     val videoQuality: VideoQuality = VideoQuality.UHD_4K_30,
     val supportedVideoQualities: List<VideoQuality> = listOf(
         VideoQuality.FHD_30,
@@ -103,10 +111,11 @@ data class CameraUiState(
     val manualControls: ManualControlsState = ManualControlsState(),
     val activeDial: LumiaDialType? = null,
     val allDialsExpanded: Boolean = false,
-    val bokehApertureValue: Float = 2.0f, // f/1.4 .. f/5.6
+    val bokehApertureValue: Float = 2.0f,
     val zoomRatio: Float = 1.0f,
     val maxZoomRatio: Float = 8.0f,
     val isCapturing: Boolean = false,
+    val shutterFlashTick: Long = 0L,
     val isRecording: Boolean = false,
     val recordingDurationSec: Long = 0L,
     val audioLevelNormalized: Float = 0f,

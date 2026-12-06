@@ -1,6 +1,9 @@
 package com.lunacamera.app.ui.components
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,9 +21,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -30,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import com.lunacamera.app.R
 import com.lunacamera.app.camera.CameraUiState
 import com.lunacamera.app.camera.FlashMode
+import com.lunacamera.app.camera.HdrMode
 import com.lunacamera.app.camera.LumiaDialType
 import com.lunacamera.app.camera.WhiteBalanceOption
 import com.lunacamera.app.ui.theme.LumiaColors
@@ -38,13 +44,24 @@ import com.lunacamera.app.ui.theme.LumiaColors
 fun LumiaTopControlBar(
     uiState: CameraUiState,
     onCycleFlash: () -> Unit,
+    onCycleHdr: () -> Unit,
     onSelectDial: (LumiaDialType) -> Unit,
-    onResetManual: () -> Unit,
-    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val manual = uiState.manualControls
     val evStep = uiState.topology?.evStep ?: 0.25f
+
+    val targetIconAngle = when (uiState.deviceOrientationDeg) {
+        90 -> -90f
+        270 -> 90f
+        180 -> 180f
+        else -> 0f
+    }
+    val iconRotation by animateFloatAsState(
+        targetValue = targetIconAngle,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "TopBarIconRotation"
+    )
 
     val flashIcon = when (manual.flashMode) {
         FlashMode.AUTO -> R.drawable.ic_lumia_flash_auto
@@ -86,7 +103,17 @@ fun LumiaTopControlBar(
                 valueLabel = manual.flashMode.label,
                 isActive = manual.flashMode == FlashMode.ON,
                 isSelected = false,
+                iconRotation = iconRotation,
                 onClick = onCycleFlash
+            )
+
+            LumiaDialBadgeButton(
+                iconRes = R.drawable.ic_lumia_hdr,
+                valueLabel = manual.hdrMode.label,
+                isActive = manual.hdrMode == HdrMode.ON,
+                isSelected = false,
+                iconRotation = iconRotation,
+                onClick = onCycleHdr
             )
 
             LumiaDialBadgeButton(
@@ -94,6 +121,7 @@ fun LumiaTopControlBar(
                 valueLabel = wbValue,
                 isActive = manual.whiteBalance != WhiteBalanceOption.AUTO,
                 isSelected = uiState.activeDial == LumiaDialType.WB || uiState.allDialsExpanded,
+                iconRotation = iconRotation,
                 onClick = { onSelectDial(LumiaDialType.WB) }
             )
 
@@ -102,6 +130,7 @@ fun LumiaTopControlBar(
                 valueLabel = mfValue,
                 isActive = manual.focusNormalized != null,
                 isSelected = uiState.activeDial == LumiaDialType.FOCUS || uiState.allDialsExpanded,
+                iconRotation = iconRotation,
                 onClick = { onSelectDial(LumiaDialType.FOCUS) }
             )
 
@@ -110,6 +139,7 @@ fun LumiaTopControlBar(
                 valueLabel = isoValue,
                 isActive = manual.isoValue != null,
                 isSelected = uiState.activeDial == LumiaDialType.ISO || uiState.allDialsExpanded,
+                iconRotation = iconRotation,
                 onClick = { onSelectDial(LumiaDialType.ISO) }
             )
 
@@ -118,6 +148,7 @@ fun LumiaTopControlBar(
                 valueLabel = shutterValue,
                 isActive = manual.shutterSpeedNs != null,
                 isSelected = uiState.activeDial == LumiaDialType.SHUTTER || uiState.allDialsExpanded,
+                iconRotation = iconRotation,
                 onClick = { onSelectDial(LumiaDialType.SHUTTER) }
             )
 
@@ -126,21 +157,8 @@ fun LumiaTopControlBar(
                 valueLabel = evValue,
                 isActive = manual.evCompensationSteps != 0,
                 isSelected = uiState.activeDial == LumiaDialType.EV || uiState.allDialsExpanded,
+                iconRotation = iconRotation,
                 onClick = { onSelectDial(LumiaDialType.EV) }
-            )
-
-            LumiaDialBadgeButton(
-                iconRes = R.drawable.ic_lumia_settings,
-                valueLabel = if (manual.isAnyManualActive) "AUTO" else "MENU",
-                isActive = manual.isAnyManualActive,
-                isSelected = false,
-                onClick = {
-                    if (manual.isAnyManualActive && (uiState.activeDial != null || uiState.allDialsExpanded)) {
-                        onResetManual()
-                    } else {
-                        onOpenSettings()
-                    }
-                }
             )
         }
     }
@@ -152,6 +170,7 @@ private fun LumiaDialBadgeButton(
     valueLabel: String,
     isActive: Boolean,
     isSelected: Boolean,
+    iconRotation: Float,
     onClick: () -> Unit
 ) {
     val ringColor = when {
@@ -182,8 +201,10 @@ private fun LumiaDialBadgeButton(
             Icon(
                 painter = painterResource(id = iconRes),
                 contentDescription = valueLabel,
-                tint = if (isSelected) LumiaColors.LumiaCyan else Color.White,
-                modifier = Modifier.size(18.dp)
+                tint = if (isSelected) LumiaColors.LumiaCyan else if (isActive) LumiaColors.LumiaAmber else Color.White,
+                modifier = Modifier
+                    .size(18.dp)
+                    .rotate(iconRotation)
             )
         }
         Spacer(modifier = Modifier.height(2.dp))

@@ -3,6 +3,9 @@ package com.lunacamera.app.ui.screen
 import android.content.Intent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,16 +26,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +65,25 @@ fun CameraScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+
+    var shutterPressed by remember { mutableStateOf(false) }
+    val shutterScale by animateFloatAsState(
+        targetValue = if (shutterPressed) 0.90f else 1.0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessHigh),
+        label = "ShutterScale"
+    )
+
+    val targetIconAngle = when (uiState.deviceOrientationDeg) {
+        90 -> -90f
+        270 -> 90f
+        180 -> 180f
+        else -> 0f
+    }
+    val iconRotation by animateFloatAsState(
+        targetValue = targetIconAngle,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "BottomIconRotation"
+    )
 
     DisposableEffect(Unit) {
         onDispose {
@@ -107,10 +133,14 @@ fun CameraScreen(
                 }
         )
 
-        // 2. Viewfinder Grid, Reticle, Color Badge, Recording Timer & Audio Meter
-        LumiaViewfinderOverlay(uiState = uiState)
+        // 2. Viewfinder Grid, Reticle, Color/HDR Badge, Settings & Reset Pills, Shutter Flash
+        LumiaViewfinderOverlay(
+            uiState = uiState,
+            onOpenSettings = { viewModel.setShowSettingsSheet(true) },
+            onResetManual = viewModel::resetAllManualToAuto
+        )
 
-        // 3. Lumia Camera 8.1 Concentric Semicircular Radial Dials
+        // 3. Lumia Camera 8.1 Concentric Semicircular Radial Dials (Zero overlap!)
         LumiaRadialDialsOverlay(
             uiState = uiState,
             onSetWb = viewModel::setWhiteBalance,
@@ -122,17 +152,16 @@ fun CameraScreen(
             onDismiss = { viewModel.dismissAllDials() }
         )
 
-        // 4. Lumia Camera 8.1 Top Control Strip
+        // 4. Lumia Camera 8.1 Top Control Strip (Flash | HDR | WB | MF | ISO | S | EV)
         LumiaTopControlBar(
             uiState = uiState,
             onCycleFlash = viewModel::cycleFlashMode,
+            onCycleHdr = viewModel::cycleHdrMode,
             onSelectDial = viewModel::toggleSingleDial,
-            onResetManual = viewModel::resetAllManualToAuto,
-            onOpenSettings = { viewModel.setShowSettingsSheet(true) },
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
-        // 5. Bottom Deck: Modes + Lumia Pull-to-Pro Shutter Bar
+        // 5. Bottom Deck: Modes (auto-hides when Pro dials open) + Pull-to-Pro Shutter Bar
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
@@ -149,19 +178,26 @@ fun CameraScreen(
                 onApertureChange = viewModel::setBokehAperture
             )
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(3.dp))
 
-            // Tappable & draggable Lumia Pro Fan Handle
+            // Tappable Pro Fan Handle
             Box(
                 modifier = Modifier
-                    .clickable { viewModel.setAllDialsExpanded(!uiState.allDialsExpanded) }
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .clickable {
+                        if (uiState.allDialsExpanded || uiState.activeDial != null) {
+                            viewModel.dismissAllDials()
+                        } else {
+                            viewModel.setAllDialsExpanded(true)
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 3.dp)
             ) {
+                val isAnyDialOpen = uiState.allDialsExpanded || uiState.activeDial != null
                 Text(
-                    text = if (uiState.allDialsExpanded) "▼ CHẠM HOẶC KÉO XUỐNG ĐỂ THU GỌN VÒNG PRO" else "▲ KÉO NÚT CHỤP LÊN (HOẶC CHẠM ĐÂY) MỞ 5 VÒNG PRO",
-                    color = if (uiState.allDialsExpanded) LumiaColors.LumiaCyan else LumiaColors.MutedText.copy(alpha = 0.88f),
+                    text = if (isAnyDialOpen) "▼ CHẠM HOẶC KÉO XUỐNG ĐỂ THU GỌN VÒNG PRO" else "▲ KÉO NÚT CHỤP LÊN (HOẶC CHẠM) MỞ 5 VÒNG PRO",
+                    color = if (isAnyDialOpen) LumiaColors.LumiaCyan else LumiaColors.MutedText.copy(alpha = 0.88f),
                     fontSize = 9.sp,
-                    letterSpacing = 0.9.sp,
+                    letterSpacing = 0.8.sp,
                     fontWeight = FontWeight.Light
                 )
             }
@@ -199,61 +235,63 @@ fun CameraScreen(
                         painter = painterResource(id = R.drawable.ic_lumia_gallery),
                         contentDescription = "Thư viện",
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier
+                            .size(22.dp)
+                            .rotate(iconRotation)
                     )
                 }
 
-                // Unified Conflict-Free Lumia Shutter Button (Tap -> Capture, Drag Up -> 5 Pro Dials, Drag Down -> Close)
+                // Zero-Shutter-Lag Lumia Shutter Button (Bounce scale + Pull Up for Pro Dials)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(74.dp)
+                        .scale(shutterScale)
                         .clip(CircleShape)
                         .border(
                             width = 3.dp,
                             color = if (uiState.currentMode == CaptureMode.VIDEO) LumiaColors.CanonRed else Color.White,
                             shape = CircleShape
                         )
-                        .pointerInput(uiState.allDialsExpanded) {
+                        .pointerInput(uiState.allDialsExpanded, uiState.activeDial) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
+                                shutterPressed = true
                                 val startY = down.position.y
                                 var dragTriggered = false
                                 var maxDeltaY = 0f
 
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!change.pressed) {
-                                        if (!dragTriggered && abs(maxDeltaY) < 28f) {
-                                            viewModel.onShutterPressed()
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed) {
+                                            if (!dragTriggered && abs(maxDeltaY) < 28f) {
+                                                viewModel.onShutterPressed()
+                                            }
+                                            break
                                         }
-                                        break
+                                        val deltaY = change.position.y - startY
+                                        if (abs(deltaY) > abs(maxDeltaY)) {
+                                            maxDeltaY = deltaY
+                                        }
+                                        if (!dragTriggered && deltaY < -34f) {
+                                            dragTriggered = true
+                                            viewModel.setAllDialsExpanded(true)
+                                            change.consume()
+                                        } else if (!dragTriggered && deltaY > 34f && (uiState.allDialsExpanded || uiState.activeDial != null)) {
+                                            dragTriggered = true
+                                            viewModel.dismissAllDials()
+                                            change.consume()
+                                        }
                                     }
-                                    val deltaY = change.position.y - startY
-                                    if (abs(deltaY) > abs(maxDeltaY)) {
-                                        maxDeltaY = deltaY
-                                    }
-                                    if (!dragTriggered && deltaY < -36f) {
-                                        dragTriggered = true
-                                        viewModel.setAllDialsExpanded(true)
-                                        change.consume()
-                                    } else if (!dragTriggered && deltaY > 36f && uiState.allDialsExpanded) {
-                                        dragTriggered = true
-                                        viewModel.setAllDialsExpanded(false)
-                                        change.consume()
-                                    }
+                                } finally {
+                                    shutterPressed = false
                                 }
                             }
                         }
                 ) {
-                    if (uiState.isCapturing) {
-                        CircularProgressIndicator(
-                            color = LumiaColors.LumiaCyan,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    } else if (uiState.currentMode == CaptureMode.VIDEO) {
+                    if (uiState.currentMode == CaptureMode.VIDEO) {
                         Box(
                             modifier = Modifier
                                 .size(if (uiState.isRecording) 26.dp else 54.dp)
@@ -267,13 +305,15 @@ fun CameraScreen(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .size(58.dp)
-                                .background(Color.White.copy(alpha = 0.92f), CircleShape)
+                                .background(Color.White.copy(alpha = 0.94f), CircleShape)
                         ) {
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_lumia_photo),
                                 contentDescription = "Chụp ảnh",
                                 tint = LumiaColors.PureBlack,
-                                modifier = Modifier.size(24.dp)
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .rotate(iconRotation)
                             )
                         }
                     }
@@ -302,7 +342,9 @@ fun CameraScreen(
                         painter = painterResource(id = R.drawable.ic_lumia_camera_switch),
                         contentDescription = "Đổi camera trước/sau",
                         tint = if (uiState.isFrontCamera) LumiaColors.LumiaCyan else Color.White,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier
+                            .size(22.dp)
+                            .rotate(iconRotation)
                     )
                 }
             }

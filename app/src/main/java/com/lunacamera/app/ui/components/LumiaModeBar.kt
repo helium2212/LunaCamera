@@ -1,5 +1,10 @@
 package com.lunacamera.app.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,144 +47,153 @@ fun LumiaModeControlsPanel(
     onApertureChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = modifier.fillMaxWidth()
+    val dialsOpen = uiState.activeDial != null || uiState.allDialsExpanded
+
+    // Smoothly collapse mode strip & f-stop slider when Lumia Pro Radial Dials are open -> ZERO OVERLAP!
+    AnimatedVisibility(
+        visible = !dialsOpen,
+        enter = fadeIn() + expandVertically(),
+        exit = fadeOut() + shrinkVertically(),
+        modifier = modifier
     ) {
-        // Contextual sub-bar for Video Quality (1080p 30/60, 4K 30/60) or Bokeh/Portrait Aperture f/1.4-f/5.6
-        if (uiState.currentMode == CaptureMode.VIDEO) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .padding(bottom = 8.dp)
-                    .background(LumiaColors.MetroGlass, RoundedCornerShape(2.dp))
-                    .border(1.dp, LumiaColors.SubtleStroke, RoundedCornerShape(2.dp))
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_lumia_audio_hq),
-                    contentDescription = "Stereo HQ Audio",
-                    tint = LumiaColors.LumiaCyan,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = "${uiState.settings.audioBitrateKbps}k",
-                    color = LumiaColors.LumiaCyan,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                VideoQuality.entries.forEach { quality ->
-                    val supported = uiState.supportedVideoQualities.contains(quality)
-                    val selected = uiState.videoQuality == quality
-                    Box(
-                        modifier = Modifier
-                            .background(
-                                when {
-                                    selected -> LumiaColors.LumiaCyan
-                                    supported -> Color.Transparent
-                                    else -> Color.White.copy(alpha = 0.05f)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (uiState.currentMode == CaptureMode.VIDEO) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .padding(bottom = 6.dp)
+                        .background(LumiaColors.MetroGlass, RoundedCornerShape(2.dp))
+                        .border(1.dp, LumiaColors.SubtleStroke, RoundedCornerShape(2.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_lumia_audio_hq),
+                        contentDescription = "Stereo HQ Audio",
+                        tint = LumiaColors.LumiaCyan,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "${uiState.settings.audioBitrateKbps}k",
+                        color = LumiaColors.LumiaCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    VideoQuality.entries.forEach { quality ->
+                        val supported = uiState.supportedVideoQualities.contains(quality)
+                        val selected = uiState.videoQuality == quality
+                        Box(
+                            modifier = Modifier
+                                .background(
+                                    when {
+                                        selected -> LumiaColors.LumiaCyan
+                                        supported -> Color.Transparent
+                                        else -> Color.White.copy(alpha = 0.05f)
+                                    },
+                                    RoundedCornerShape(2.dp)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (selected) LumiaColors.LumiaCyan else LumiaColors.SubtleStroke,
+                                    RoundedCornerShape(2.dp)
+                                )
+                                .clickable(enabled = !uiState.isRecording) {
+                                    onSelectVideoQuality(quality)
+                                }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = quality.label,
+                                color = when {
+                                    selected -> Color.Black
+                                    supported -> Color.White
+                                    else -> Color.White.copy(alpha = 0.35f)
                                 },
-                                RoundedCornerShape(2.dp)
+                                fontSize = 10.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                             )
-                            .border(
-                                1.dp,
-                                if (selected) LumiaColors.LumiaCyan else LumiaColors.SubtleStroke,
-                                RoundedCornerShape(2.dp)
-                            )
-                            .clickable(enabled = !uiState.isRecording) {
-                                onSelectVideoQuality(quality)
-                            }
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = quality.label,
-                            color = when {
-                                selected -> Color.Black
-                                supported -> Color.White
-                                else -> Color.White.copy(alpha = 0.35f)
-                            },
-                            fontSize = 10.5.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
+                        }
                     }
                 }
+            } else if (uiState.currentMode == CaptureMode.BOKEH || uiState.currentMode == CaptureMode.PORTRAIT) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .padding(horizontal = 24.dp, vertical = 3.dp)
+                        .background(LumiaColors.MetroGlass, RoundedCornerShape(2.dp))
+                        .border(1.dp, LumiaColors.SubtleStroke, RoundedCornerShape(2.dp))
+                        .padding(horizontal = 10.dp, vertical = 1.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_lumia_bokeh),
+                        contentDescription = "Aperture",
+                        tint = LumiaColors.LumiaAmber,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "f/${"%.1f".format(uiState.bokehApertureValue)}",
+                        color = LumiaColors.LumiaAmber,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Slider(
+                        value = uiState.bokehApertureValue,
+                        onValueChange = onApertureChange,
+                        valueRange = 1.4f..5.6f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = LumiaColors.LumiaAmber,
+                            activeTrackColor = LumiaColors.LumiaAmber,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(28.dp)
+                            .padding(start = 6.dp)
+                    )
+                }
             }
-        } else if (uiState.currentMode == CaptureMode.BOKEH || uiState.currentMode == CaptureMode.PORTRAIT) {
+
+            // Compact, cleanly spaced Lumia mode strip so VIDEO & all modes fit comfortably!
             Row(
+                horizontalArrangement = Arrangement.spacedBy(13.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .padding(horizontal = 24.dp, vertical = 4.dp)
-                    .background(LumiaColors.MetroGlass, RoundedCornerShape(2.dp))
-                    .border(1.dp, LumiaColors.SubtleStroke, RoundedCornerShape(2.dp))
-                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_lumia_bokeh),
-                    contentDescription = "Aperture",
-                    tint = LumiaColors.LumiaAmber,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "f/${"%.1f".format(uiState.bokehApertureValue)}",
-                    color = LumiaColors.LumiaAmber,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Slider(
-                    value = uiState.bokehApertureValue,
-                    onValueChange = onApertureChange,
-                    valueRange = 1.4f..5.6f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = LumiaColors.LumiaAmber,
-                        activeTrackColor = LumiaColors.LumiaAmber,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(30.dp)
-                        .padding(start = 8.dp)
-                )
-            }
-        }
-
-        // Lumia Windows Mobile horizontal mode strip
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 6.dp)
-        ) {
-            uiState.availableModes.forEach { mode ->
-                val selected = mode == uiState.currentMode
-                val label = when (mode) {
-                    CaptureMode.FULL_RES_UNCROPPED -> "${uiState.deviceProfile.maxFullResMegapixels}MP MAX"
-                    else -> mode.shortLabel
-                }
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clickable(enabled = !uiState.isRecording) { onSelectMode(mode) }
-                        .padding(vertical = 2.dp)
-                ) {
-                    Text(
-                        text = label,
-                        color = if (selected) LumiaColors.LumiaCyan else Color.White.copy(alpha = 0.72f),
-                        fontSize = if (selected) 13.sp else 12.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Light,
-                        letterSpacing = 1.sp
-                    )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Box(
+                uiState.availableModes.forEach { mode ->
+                    val selected = mode == uiState.currentMode
+                    val label = when (mode) {
+                        CaptureMode.FULL_RES_UNCROPPED -> "${uiState.deviceProfile.maxFullResMegapixels}MP"
+                        else -> mode.shortLabel
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .width(if (selected) 24.dp else 0.dp)
-                            .height(2.dp)
-                            .background(if (selected) LumiaColors.LumiaCyan else Color.Transparent)
-                    )
+                            .clickable(enabled = !uiState.isRecording) { onSelectMode(mode) }
+                            .padding(vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) LumiaColors.LumiaCyan else Color.White.copy(alpha = 0.72f),
+                            fontSize = if (selected) 12.sp else 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Light,
+                            letterSpacing = 0.6.sp
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(if (selected) 20.dp else 0.dp)
+                                .height(2.dp)
+                                .background(if (selected) LumiaColors.LumiaCyan else Color.Transparent)
+                        )
+                    }
                 }
             }
         }

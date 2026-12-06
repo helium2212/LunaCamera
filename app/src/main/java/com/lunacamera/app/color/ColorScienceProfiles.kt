@@ -28,7 +28,8 @@ object ColorScienceProfiles {
     fun forPhotoPreview(
         style: PhotoColorStyle,
         deviceWarmthBias: Float,
-        manualWbWarmthOffset: Float = 0f
+        manualWbWarmthOffset: Float = 0f,
+        hdrActive: Boolean = false
     ): ShaderColorParams {
         val base = when (style) {
             PhotoColorStyle.CANON_STANDARD -> ShaderColorParams(
@@ -37,9 +38,9 @@ object ColorScienceProfiles {
                 tintMagenta = 0.018f,
                 contrast = 1.07f,
                 saturation = 1.08f,
-                shadowLift = 0.03f,
+                shadowLift = 0.04f,
                 highlightRollOff = 0.14f,
-                sharpenAmount = 0.18f
+                sharpenAmount = 0.16f
             )
             PhotoColorStyle.CANON_PORTRAIT -> ShaderColorParams(
                 modeId = 0,
@@ -47,7 +48,7 @@ object ColorScienceProfiles {
                 tintMagenta = 0.028f,
                 contrast = 1.03f,
                 saturation = 1.05f,
-                shadowLift = 0.06f,
+                shadowLift = 0.07f,
                 highlightRollOff = 0.18f,
                 sharpenAmount = 0.08f
             )
@@ -57,29 +58,36 @@ object ColorScienceProfiles {
                 tintMagenta = 0.008f,
                 contrast = 1.01f,
                 saturation = 1.01f,
-                shadowLift = 0.04f,
+                shadowLift = 0.05f,
                 highlightRollOff = 0.12f,
                 sharpenAmount = 0.10f
             )
         }
-        return base.copy(warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f))
+        val hdrShadowBoost = if (hdrActive) 0.16f else 0f
+        val hdrHighlightBoost = if (hdrActive) 0.20f else 0f
+        return base.copy(
+            warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f),
+            shadowLift = (base.shadowLift + hdrShadowBoost).coerceAtMost(0.32f),
+            highlightRollOff = (base.highlightRollOff + hdrHighlightBoost).coerceAtMost(0.45f)
+        )
     }
 
     fun forVideo(
         style: VideoColorStyle,
         deviceShadowLift: Float,
-        manualWbWarmthOffset: Float = 0f
+        manualWbWarmthOffset: Float = 0f,
+        hdrActive: Boolean = false
     ): ShaderColorParams {
         val base = when (style) {
             VideoColorStyle.INSTA360_LUNA_ULTRA_LEICA -> ShaderColorParams(
                 modeId = 1,
                 warmth = 0.015f,
                 tintMagenta = -0.005f,
-                contrast = 1.12f,
+                contrast = 1.11f,
                 saturation = 1.11f,
                 shadowLift = deviceShadowLift,
                 highlightRollOff = 0.24f,
-                sharpenAmount = 0.26f
+                sharpenAmount = 0.24f
             )
             VideoColorStyle.INSTA360_LUNA_PUREVIDEO -> ShaderColorParams(
                 modeId = 2,
@@ -87,9 +95,9 @@ object ColorScienceProfiles {
                 tintMagenta = 0.004f,
                 contrast = 1.09f,
                 saturation = 1.14f,
-                shadowLift = (deviceShadowLift + 0.10f).coerceAtMost(0.32f),
+                shadowLift = (deviceShadowLift + 0.10f).coerceAtMost(0.34f),
                 highlightRollOff = 0.28f,
-                sharpenAmount = 0.22f
+                sharpenAmount = 0.20f
             )
             VideoColorStyle.INSTA360_LUNA_ILOG -> ShaderColorParams(
                 modeId = 3,
@@ -102,6 +110,12 @@ object ColorScienceProfiles {
                 sharpenAmount = 0.05f
             )
         }
-        return base.copy(warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f))
+        val hdrShadowBoost = if (hdrActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) 0.10f else 0f
+        val hdrHighlightBoost = if (hdrActive && style != VideoColorStyle.INSTA360_LUNA_ILOG) 0.12f else 0f
+        return base.copy(
+            warmth = (base.warmth + manualWbWarmthOffset).coerceIn(-0.18f, 0.22f),
+            shadowLift = (base.shadowLift + hdrShadowBoost).coerceAtMost(0.38f),
+            highlightRollOff = (base.highlightRollOff + hdrHighlightBoost).coerceAtMost(0.48f)
+        )
     }
 }

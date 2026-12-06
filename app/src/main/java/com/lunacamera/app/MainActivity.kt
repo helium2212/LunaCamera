@@ -3,6 +3,7 @@ package com.lunacamera.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.OrientationEventListener
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -48,12 +49,26 @@ import com.lunacamera.app.ui.theme.LunaCameraTheme
 class MainActivity : ComponentActivity() {
 
     private val cameraViewModel: CameraViewModel by viewModels()
+    private var orientationListener: OrientationEventListener? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
+
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val snapped = when {
+                    orientation >= 315 || orientation < 45 -> 0
+                    orientation in 45..134 -> 90
+                    orientation in 135..224 -> 180
+                    else -> 270
+                }
+                cameraViewModel.updateDeviceOrientation(snapped)
+            }
+        }
 
         setContent {
             LunaCameraTheme {
@@ -67,6 +82,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        orientationListener?.enable()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        orientationListener?.disable()
     }
 
     private fun hideSystemBars() {

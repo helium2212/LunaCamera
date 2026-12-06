@@ -37,6 +37,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         engine.onCapturingChanged = { busy ->
             _uiState.update { it.copy(isCapturing = busy) }
         }
+        engine.onShutterFired = {
+            _uiState.update { it.copy(shutterFlashTick = System.currentTimeMillis()) }
+        }
         engine.onRecordingStateChanged = { recording ->
             _uiState.update { it.copy(isRecording = recording) }
             if (recording) startRecordingMonitor() else stopRecordingMonitor()
@@ -86,6 +89,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 audioBitrateKbps = profile.audioBitrateBps / 1000
             )
         )
+    }
+
+    fun updateDeviceOrientation(degrees: Int) {
+        if (_uiState.value.deviceOrientationDeg != degrees) {
+            _uiState.update { it.copy(deviceOrientationDeg = degrees) }
+            engine.updateDeviceOrientation(degrees)
+        }
     }
 
     fun attachSurface(surface: Surface, width: Int, height: Int) {
@@ -160,13 +170,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cycleFlashMode() {
-        val current = _uiState.value.manualControls.flashMode
-        val next = when (current) {
+        val next = when (_uiState.value.manualControls.flashMode) {
             FlashMode.AUTO -> FlashMode.ON
             FlashMode.ON -> FlashMode.OFF
             FlashMode.OFF -> FlashMode.AUTO
         }
         updateManual { it.copy(flashMode = next) }
+    }
+
+    fun cycleHdrMode() {
+        val next = when (_uiState.value.manualControls.hdrMode) {
+            HdrMode.AUTO -> HdrMode.ON
+            HdrMode.ON -> HdrMode.OFF
+            HdrMode.OFF -> HdrMode.AUTO
+        }
+        updateManual { it.copy(hdrMode = next) }
+        showBanner("HDR: ${next.label}")
     }
 
     fun toggleSingleDial(dial: LumiaDialType) {
@@ -193,7 +212,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetAllManualToAuto() {
         val flash = _uiState.value.manualControls.flashMode
-        val reset = ManualControlsState(flashMode = flash)
+        val hdr = _uiState.value.manualControls.hdrMode
+        val reset = ManualControlsState(flashMode = flash, hdrMode = hdr)
         _uiState.update {
             it.copy(
                 manualControls = reset,
@@ -202,7 +222,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         engine.updateManualControls(reset)
-        showBanner("Đã đặt lại tất cả vòng xoay về AUTO")
+        showBanner("Đã đặt lại các vòng xoay về AUTO")
     }
 
     fun setWhiteBalance(option: WhiteBalanceOption) {
@@ -255,7 +275,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         focusHideJob?.cancel()
         focusHideJob = viewModelScope.launch {
-            delay(2200)
+            delay(2000)
             _uiState.update { it.copy(focusReticle = it.focusReticle.copy(visible = false)) }
         }
     }
@@ -320,7 +340,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusBanner = message) }
         bannerClearJob?.cancel()
         bannerClearJob = viewModelScope.launch {
-            delay(2800)
+            delay(2200)
             _uiState.update { it.copy(statusBanner = null) }
         }
     }

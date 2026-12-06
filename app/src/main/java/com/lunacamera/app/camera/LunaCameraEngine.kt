@@ -69,6 +69,8 @@ class LunaCameraEngine(
 
     private var currentMode: CaptureMode = CaptureMode.PHOTO_12MP
     private var isFrontCamera: Boolean = false
+    @Volatile
+    private var deviceOrientationDeg: Int = 0
     private var currentVideoQuality: VideoQuality = VideoQuality.UHD_4K_30
     private var currentManual: ManualControlsState = ManualControlsState()
     private var currentSettings: CameraSettings = CameraSettings()
@@ -81,6 +83,7 @@ class LunaCameraEngine(
     var onStatusMessage: ((String) -> Unit)? = null
     var onMediaSaved: ((Uri) -> Unit)? = null
     var onCapturingChanged: ((Boolean) -> Unit)? = null
+    var onShutterFired: (() -> Unit)? = null
     var onRecordingStateChanged: ((Boolean) -> Unit)? = null
 
     fun startThread() {
@@ -88,6 +91,10 @@ class LunaCameraEngine(
             cameraThread = HandlerThread("LunaCamera2Thread").apply { start() }
             cameraHandler = Handler(cameraThread!!.looper)
         }
+    }
+
+    fun updateDeviceOrientation(degrees: Int) {
+        deviceOrientationDeg = ((degrees % 360) + 360) % 360
     }
 
     fun attachPreviewSurface(surface: Surface, width: Int, height: Int) {
@@ -184,8 +191,9 @@ class LunaCameraEngine(
 
         val sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val effX = if (isFrontCamera) 1f - lastFocusNormX else lastFocusNormX
         val mappedX = if (sensorOrient == 270) 1f - lastFocusNormY else lastFocusNormY
-        val mappedY = if (sensorOrient == 270) lastFocusNormX else 1f - lastFocusNormX
+        val mappedY = if (sensorOrient == 270) effX else 1f - effX
 
         val centerX = (mappedX * sensorRect.width()).toInt().coerceIn(0, sensorRect.width())
         val centerY = (mappedY * sensorRect.height()).toInt().coerceIn(0, sensorRect.height())
@@ -232,11 +240,13 @@ class LunaCameraEngine(
 
     private fun updateShaderForCurrentMode() {
         val wbOffset = wbShaderWarmthOffset(currentManual.whiteBalance)
+        val hdrActive = currentManual.hdrMode != HdrMode.OFF
         val shaderParams = if (currentMode == CaptureMode.VIDEO) {
             ColorScienceProfiles.forVideo(
                 style = currentSettings.videoColorStyle,
                 deviceShadowLift = profile.lunaUltraShadowLift,
-                manualWbWarmthOffset = wbOffset
+                manualWbWarmthOffset = wbOffset,
+                hdrActive = hdrActive
             )
         } else {
             val effectiveStyle = if (currentMode == CaptureMode.PORTRAIT) {
@@ -247,7 +257,8 @@ class LunaCameraEngine(
             ColorScienceProfiles.forPhotoPreview(
                 style = effectiveStyle,
                 deviceWarmthBias = profile.canonWarmthBias,
-                manualWbWarmthOffset = wbOffset
+                manualWbWarmthOffset = wbOffset,
+                hdrActive = hdrActive
             )
         }
         glRenderer.updateColorParams(shaderParams)
@@ -264,6 +275,16 @@ class LunaCameraEngine(
             return topology.ultraWideCameraId
         }
         return topology.mainBackCameraId
+    }
+
+    private fun computeOutputOrientationDegrees(chars: CameraCharacteristics): Int {
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION)
+            ?: if (isFrontCamera) 270 else 90
+        return if (isFrontCamera) {
+            (sensorOrientation - deviceOrientationDeg + 360) % 360
+        } else {
+            (sensorOrientation + deviceOrientationDeg) % 360
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -323,7 +344,8 @@ class LunaCameraEngine(
 
         if (currentMode != CaptureMode.VIDEO) {
             val captureSize = chooseStillCaptureSize(chars)
-            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 2)
+            // Buffer up to 3 frames for Zero-Shutter-Lag rapid shooting!
+            val reader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.JPEG, 3)
             reader.setOnImageAvailableListener({ r ->
                 val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                 val buffer = image.planes[0].buffer
@@ -348,7 +370,6 @@ class LunaCameraEngine(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    // Graceful HAL fallback if API 31+ MAXIMUM_RESOLUTION JPEG stream is rejected by firmware
                     if (currentMode == CaptureMode.FULL_RES_UNCROPPED && !forceStandardFallbackForMaxRes) {
                         forceStandardFallbackForMaxRes = true
                         onStatusMessage?.invoke("Đang dùng luồng độ phân giải gốc chuẩn của cảm biến...")
@@ -411,11 +432,25 @@ class LunaCameraEngine(
         chars: CameraCharacteristics,
         isStillCapture: Boolean
     ) {
-        // 1. General 3A & Tone quality
-        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        val manualExposureActive = currentManual.isoValue != null || currentManual.shutterSpeedNs != null
+        val wantHwHdr = currentManual.hdrMode == HdrMode.ON && !manualExposureActive
+        val sceneModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES) ?: IntArray(0)
 
-        // OriginOS 5 (iQOO Z10x) optimization: avoid heavy EDGE_MODE_HIGH_QUALITY during high-fps preview
-        if (profile.originOsEdgeModeWorkaround && !isStillCapture) {
+        // 1. Hardware HDR Scene Mode + High-Quality Tonemap
+        if (wantHwHdr && sceneModes.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR)) {
+            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE)
+            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_HDR)
+        } else {
+            builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        }
+
+        val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+        if (tonemapModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
+            builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+        }
+
+        // Fast preview edge/NR vs high-quality still capture (keeps preview 60fps silky smooth!)
+        if (!isStillCapture && (profile.originOsEdgeModeWorkaround || currentMode == CaptureMode.VIDEO)) {
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
         } else {
@@ -423,7 +458,7 @@ class LunaCameraEngine(
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
         }
 
-        // 2. Stabilization (Pixel 7a OIS+EIS Preview Stab API 33+, iQOO Z10x OIS+EIS Video Stab)
+        // 2. Hardware OIS + EIS Stabilization
         if (currentSettings.enableStabilization) {
             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
             if (profile.enableOisByDefault && oisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
@@ -524,8 +559,7 @@ class LunaCameraEngine(
             )
         }
 
-        // 7. OriginOS 5 & Pixel 7a Safe White Balance:
-        // Prefer HAL native AWB presets first (prevents flicker on MediaTek/OriginOS 5), paired with GLSL WB calibration!
+        // 7. OriginOS 5 & Pixel 7a Safe White Balance
         val awbModes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
         val targetAwbPreset = when (currentManual.whiteBalance) {
             WhiteBalanceOption.AUTO -> CameraMetadata.CONTROL_AWB_MODE_AUTO
@@ -558,6 +592,11 @@ class LunaCameraEngine(
         }
     }
 
+    /**
+     * Zero-Shutter-Lag fast capture:
+     * Triggers instant shutter feedback, unlocks shutter button immediately upon sensor readout
+     * (onCaptureCompleted), and offloads Canon Color + Smart HDR + AI Bokeh to parallel background threads.
+     */
     fun capturePhoto() {
         val handler = cameraHandler ?: return
         val camera = cameraDevice ?: return
@@ -566,13 +605,15 @@ class LunaCameraEngine(
         val chars = currentCharacteristics ?: return
 
         onCapturingChanged?.invoke(true)
+        onShutterFired?.invoke()
+
         handler.post {
             runCatching {
                 val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(reader.surface)
-                    set(CaptureRequest.JPEG_QUALITY, 98.toByte())
-                    val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                    set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation % 360)
+                    set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, computeOutputOrientationDegrees(chars))
                 }
                 applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
 
@@ -584,7 +625,8 @@ class LunaCameraEngine(
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
-                            // Handled asynchronously in ImageReader callback
+                            // Unlock shutter right away so user can keep snapping rapidly!
+                            onCapturingChanged?.invoke(false)
                         }
                     },
                     handler
@@ -604,6 +646,7 @@ class LunaCameraEngine(
         val fy = lastFocusNormY
         val aperture = currentBokehAperture
         val wbOffset = wbShaderWarmthOffset(currentManual.whiteBalance)
+        val hdrMode = currentManual.hdrMode
 
         processingScope.launch {
             try {
@@ -614,12 +657,20 @@ class LunaCameraEngine(
                     settings.photoColorStyle
                 }
 
+                val hdrStrength = when (hdrMode) {
+                    HdrMode.ON -> 0.85f
+                    HdrMode.AUTO -> 0.55f
+                    HdrMode.OFF -> 0.0f
+                }
+
                 val processed = CanonPhotoProcessor.processJpeg(
                     rawJpegBytes = rawJpegBytes,
                     options = CanonPhotoProcessor.ProcessOptions(
                         style = effectiveStyle,
                         deviceWarmthBias = profile.canonWarmthBias,
                         manualWbWarmthOffset = wbOffset,
+                        enableSmartHdr = hdrMode != HdrMode.OFF,
+                        hdrStrength = hdrStrength,
                         targetStandard12Mp = (mode == CaptureMode.PHOTO_12MP && !front),
                         preserveUncroppedMaxRes = (mode == CaptureMode.FULL_RES_UNCROPPED),
                         applyPortraitEnhancement = (mode == CaptureMode.PORTRAIT),
@@ -628,25 +679,26 @@ class LunaCameraEngine(
                         mirrorHorizontal = (front && settings.mirrorFrontPhoto),
                         focusPointNormalizedX = fx,
                         focusPointNormalizedY = fy,
-                        jpegQuality = 96
+                        jpegQuality = 95
                     )
                 )
 
+                val hdrSuffix = if (hdrMode != HdrMode.OFF) " • HDR" else ""
                 val savedUri = MediaSaver.savePhotoJpeg(
                     context = context,
                     jpegBytes = processed,
                     modeTag = mode.name,
-                    colorProfileTag = effectiveStyle.badge
+                    colorProfileTag = "${effectiveStyle.badge}$hdrSuffix"
                 )
 
                 if (savedUri != null) {
                     onMediaSaved?.invoke(savedUri)
                     val msg = when (mode) {
-                        CaptureMode.FULL_RES_UNCROPPED -> "Đã lưu ảnh MAX không crop (${effectiveStyle.badge})"
-                        CaptureMode.PHOTO_12MP -> "Đã lưu ảnh 12MP (${effectiveStyle.badge})"
-                        CaptureMode.ULTRAWIDE -> "Đã lưu ảnh góc rộng 0.5x (${effectiveStyle.badge})"
-                        CaptureMode.PORTRAIT -> "Đã lưu ảnh chân dung AI (${effectiveStyle.badge})"
-                        CaptureMode.BOKEH -> "Đã lưu ảnh xóa phông AI f/${"%.1f".format(aperture)}"
+                        CaptureMode.FULL_RES_UNCROPPED -> "Đã lưu ảnh MAX không crop$hdrSuffix"
+                        CaptureMode.PHOTO_12MP -> "Đã lưu ảnh 12MP$hdrSuffix"
+                        CaptureMode.ULTRAWIDE -> "Đã lưu ảnh góc rộng 0.5x$hdrSuffix"
+                        CaptureMode.PORTRAIT -> "Đã lưu ảnh chân dung AI$hdrSuffix"
+                        CaptureMode.BOKEH -> "Đã lưu xóa phông f/${"%.1f".format(aperture)}$hdrSuffix"
                         CaptureMode.VIDEO -> "Đã lưu"
                     }
                     onStatusMessage?.invoke(msg)
@@ -655,8 +707,6 @@ class LunaCameraEngine(
                 }
             } catch (e: Exception) {
                 onStatusMessage?.invoke("Lỗi xử lý màu Canon: ${e.localizedMessage}")
-            } finally {
-                onCapturingChanged?.invoke(false)
             }
         }
     }
@@ -687,7 +737,7 @@ class LunaCameraEngine(
 
             val useHevc = currentSettings.preferHevcVideo &&
                 (quality == VideoQuality.UHD_4K_30 || quality == VideoQuality.UHD_4K_60 || profile.preferHevcFor4k)
-            val sensorOrient = currentCharacteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION)
+            val orientationHint = currentCharacteristics?.let { computeOutputOrientationDegrees(it) }
                 ?: if (isFrontCamera) 270 else 90
 
             recorder.apply {
@@ -706,7 +756,7 @@ class LunaCameraEngine(
                     else MediaRecorder.VideoEncoder.H264
                 )
                 setVideoSize(quality.width, quality.height)
-                setOrientationHint(sensorOrient % 360)
+                setOrientationHint(orientationHint)
                 setVideoFrameRate(quality.fps)
                 setVideoEncodingBitRate(bitrate)
                 prepare()

@@ -1,6 +1,8 @@
 package com.lunacamera.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -17,12 +19,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,31 +55,26 @@ import kotlin.math.sin
 private val ISO_STEPS = listOf<Int?>(null, 50, 100, 200, 400, 800, 1600, 3200)
 private val SHUTTER_STEPS_NS = listOf<Long?>(
     null,
-    250_000L,       // 1/4000
-    500_000L,       // 1/2000
-    1_000_000L,     // 1/1000
-    2_000_000L,     // 1/500
-    4_000_000L,     // 1/250
-    8_000_000L,     // 1/125
-    16_666_666L,    // 1/60
-    33_333_333L,    // 1/30
-    66_666_666L,    // 1/15
-    125_000_000L,   // 1/8
-    250_000_000L,   // 1/4
-    500_000_000L,   // 1/2
-    1_000_000_000L, // 1s
-    2_000_000_000L, // 2s
-    4_000_000_000L  // 4s
+    250_000L,
+    500_000L,
+    1_000_000L,
+    2_000_000L,
+    4_000_000L,
+    8_000_000L,
+    16_666_666L,
+    33_333_333L,
+    66_666_666L,
+    125_000_000L,
+    250_000_000L,
+    500_000_000L,
+    1_000_000_000L,
+    2_000_000_000L,
+    4_000_000_000L
 )
 private val FOCUS_STEPS = listOf<Float?>(null, 0.0f, 0.15f, 0.30f, 0.45f, 0.60f, 0.75f, 0.90f, 1.0f)
 private val EV_STEPS = listOf(-8, -6, -4, -2, 0, 2, 4, 6, 8)
 private val WB_STEPS = WhiteBalanceOption.entries
 
-/**
- * Iconic Lumia Camera 8.1 Windows Mobile concentric curved radial dial overlay.
- * - Single arc mode when a specific parameter is tapped on the top bar.
- * - Concentric 5-ring Pro Fan mode when the shutter button is dragged inward!
- */
 @Composable
 fun LumiaRadialDialsOverlay(
     uiState: CameraUiState,
@@ -90,101 +89,127 @@ fun LumiaRadialDialsOverlay(
 ) {
     val visible = uiState.activeDial != null || uiState.allDialsExpanded
     val haptics = LocalHapticFeedback.current
+    val latestUiState by rememberUpdatedState(uiState)
+
     var focusedConcentricDial by remember(uiState.activeDial, uiState.allDialsExpanded) {
         mutableStateOf(uiState.activeDial ?: LumiaDialType.ISO)
     }
 
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn() + scaleIn(initialScale = 0.94f),
-        exit = fadeOut() + scaleOut(targetScale = 0.94f),
+        enter = fadeIn() + scaleIn(
+            initialScale = 0.94f,
+            animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+        ),
+        exit = fadeOut() + scaleOut(targetScale = 0.95f),
         modifier = modifier
     ) {
-        val dialsToShow = if (uiState.allDialsExpanded) {
-            listOf(
-                LumiaDialType.EV,
-                LumiaDialType.SHUTTER,
-                LumiaDialType.ISO,
-                LumiaDialType.FOCUS,
-                LumiaDialType.WB
-            )
-        } else {
-            listOfNotNull(uiState.activeDial)
+        val dialsToShow = remember(uiState.allDialsExpanded, uiState.activeDial) {
+            if (uiState.allDialsExpanded) {
+                listOf(
+                    LumiaDialType.EV,
+                    LumiaDialType.SHUTTER,
+                    LumiaDialType.ISO,
+                    LumiaDialType.FOCUS,
+                    LumiaDialType.WB
+                )
+            } else {
+                listOfNotNull(uiState.activeDial)
+            }
         }
 
-        val activeForReadout = if (uiState.allDialsExpanded) focusedConcentricDial else (uiState.activeDial ?: LumiaDialType.ISO)
+        val activeForReadout = if (uiState.allDialsExpanded) {
+            focusedConcentricDial
+        } else {
+            uiState.activeDial ?: LumiaDialType.ISO
+        }
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // Sweeping Lumia Radial Arcs Canvas anchored at bottom-center (above shutter)
+            // Sweeping Lumia Radial Arcs anchored cleanly ABOVE the shutter bar (zero overlap!)
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(dialsToShow, uiState.manualControls) {
-                        val updateFromTouch = { pos: Offset ->
+                    .pointerInput(dialsToShow) {
+                        var activeDragDial: LumiaDialType? = null
+                        var lastStepIndex = -1
+
+                        val updateFromTouch = { pos: Offset, isStart: Boolean ->
                             val cx = size.width * 0.5f
-                            val cy = size.height * 0.96f
+                            // Anchor center right below the shutter button so arcs sit cleanly in the open middle-lower canvas
+                            val cy = size.height * 0.89f
                             val dx = pos.x - cx
                             val dy = pos.y - cy
                             val dist = hypot(dx, dy)
-                            val angleRad = atan2(dy.toDouble(), dx.toDouble())
-                            val angleDeg = Math.toDegrees(angleRad).toFloat() // -180 .. 0 above center
+                            val angleDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
 
-                            // Arc spans from -160 deg (left) to -20 deg (right)
-                            val clampedDeg = angleDeg.coerceIn(-160f, -20f)
-                            val norm = ((clampedDeg + 160f) / 140f).coerceIn(0f, 1f)
+                            val clampedDeg = angleDeg.coerceIn(-158f, -22f)
+                            val norm = ((clampedDeg + 158f) / 136f).coerceIn(0f, 1f)
 
-                            val baseRadius = size.width * 0.34f
-                            val stepRadius = size.width * 0.105f
+                            val baseRadius = size.width * 0.28f
+                            val stepRadius = size.width * 0.095f
 
                             val chosenDial = if (dialsToShow.size == 1) {
                                 dialsToShow.first()
-                            } else {
+                            } else if (isStart || activeDragDial == null) {
                                 val idx = ((dist - baseRadius) / stepRadius).roundToInt()
                                     .coerceIn(0, dialsToShow.lastIndex)
-                                dialsToShow[idx].also { focusedConcentricDial = it }
+                                dialsToShow[idx].also {
+                                    activeDragDial = it
+                                    focusedConcentricDial = it
+                                }
+                            } else {
+                                activeDragDial!!
                             }
 
-                            applyNormalizedToDial(
+                            val newIdx = applyNormalizedToDial(
                                 dial = chosenDial,
                                 norm = norm,
-                                uiState = uiState,
+                                uiState = latestUiState,
                                 onSetWb = onSetWb,
                                 onSetFocus = onSetFocus,
                                 onSetIso = onSetIso,
                                 onSetShutter = onSetShutter,
                                 onSetEv = onSetEv
                             )
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (newIdx != lastStepIndex) {
+                                lastStepIndex = newIdx
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
                         }
 
                         detectDragGestures(
-                            onDragStart = { offset -> updateFromTouch(offset) },
+                            onDragStart = { offset ->
+                                lastStepIndex = -1
+                                updateFromTouch(offset, true)
+                            },
+                            onDragEnd = { activeDragDial = null },
+                            onDragCancel = { activeDragDial = null },
                             onDrag = { change, _ ->
                                 change.consume()
-                                updateFromTouch(change.position)
+                                updateFromTouch(change.position, false)
                             }
                         )
                     }
                     .pointerInput(dialsToShow) {
                         detectTapGestures { pos ->
                             val cx = size.width * 0.5f
-                            val cy = size.height * 0.96f
+                            val cy = size.height * 0.89f
                             val dist = hypot(pos.x - cx, pos.y - cy)
-                            val maxArcR = size.width * 0.34f + dialsToShow.size * size.width * 0.115f
-                            if (dist > maxArcR + 48f) {
+                            val maxArcR = size.width * 0.28f + dialsToShow.size * size.width * 0.10f
+                            if (dist > maxArcR + 54f) {
                                 onDismiss()
                             }
                         }
                     }
             ) {
                 val cx = size.width * 0.5f
-                val cy = size.height * 0.96f
-                val baseRadius = size.width * 0.36f
-                val ringGap = size.width * 0.105f
+                val cy = size.height * 0.89f
+                val baseRadius = size.width * 0.28f
+                val ringGap = size.width * 0.095f
 
                 dialsToShow.forEachIndexed { index, dial ->
                     val radius = if (dialsToShow.size == 1) {
-                        size.width * 0.52f
+                        size.width * 0.44f
                     } else {
                         baseRadius + index * ringGap
                     }
@@ -192,46 +217,42 @@ fun LumiaRadialDialsOverlay(
                     val normValue = currentNormalizedForDial(dial, uiState)
                     val tickCount = tickCountForDial(dial)
 
-                    // Translucent Lumia dark glass band behind arc
                     drawArc(
-                        color = LumiaColors.MetroGlass.copy(alpha = if (isFocusedRing) 0.72f else 0.42f),
-                        startAngle = 200f,
-                        sweepAngle = 140f,
+                        color = LumiaColors.MetroGlass.copy(alpha = if (isFocusedRing) 0.78f else 0.48f),
+                        startAngle = 202f,
+                        sweepAngle = 136f,
                         useCenter = false,
                         topLeft = Offset(cx - radius, cy - radius),
                         size = Size(radius * 2f, radius * 2f),
-                        style = Stroke(width = if (dialsToShow.size == 1) 46.dp.toPx() else 30.dp.toPx(), cap = StrokeCap.Butt)
+                        style = Stroke(width = if (dialsToShow.size == 1) 42.dp.toPx() else 28.dp.toPx(), cap = StrokeCap.Butt)
                     )
 
-                    // Crisp white outer & inner guide rail
                     drawArc(
-                        color = if (isFocusedRing) LumiaColors.LumiaCyan.copy(alpha = 0.85f) else LumiaColors.SubtleStroke,
-                        startAngle = 200f,
-                        sweepAngle = 140f,
+                        color = if (isFocusedRing) LumiaColors.LumiaCyan.copy(alpha = 0.90f) else LumiaColors.SubtleStroke,
+                        startAngle = 202f,
+                        sweepAngle = 136f,
                         useCenter = false,
                         topLeft = Offset(cx - radius, cy - radius),
                         size = Size(radius * 2f, radius * 2f),
                         style = Stroke(width = 1.4.dp.toPx())
                     )
 
-                    // Radial tick marks along the arc
                     for (t in 0 until tickCount) {
                         val frac = t.toFloat() / (tickCount - 1).coerceAtLeast(1)
-                        val deg = 200f + frac * 140f
+                        val deg = 202f + frac * 136f
                         val rad = deg * PI / 180.0
-                        val tickLen = if (t == 0 || t == tickCount - 1 || t == tickCount / 2) 10.dp.toPx() else 6.dp.toPx()
+                        val tickLen = if (t == 0 || t == tickCount - 1 || t == tickCount / 2) 9.dp.toPx() else 5.5.dp.toPx()
                         val innerR = radius - tickLen
-                        val outerR = radius + tickLen * 0.4f
+                        val outerR = radius + tickLen * 0.35f
                         drawLine(
-                            color = if (t == 0) LumiaColors.LumiaAmber else Color.White.copy(alpha = 0.75f),
+                            color = if (t == 0) LumiaColors.LumiaAmber else Color.White.copy(alpha = 0.78f),
                             start = Offset(cx + (innerR * cos(rad)).toFloat(), cy + (innerR * sin(rad)).toFloat()),
                             end = Offset(cx + (outerR * cos(rad)).toFloat(), cy + (outerR * sin(rad)).toFloat()),
                             strokeWidth = if (t == 0) 2.dp.toPx() else 1.2.dp.toPx()
                         )
                     }
 
-                    // Active Lumia Thumb Node on the arc
-                    val selDeg = 200f + normValue * 140f
+                    val selDeg = 202f + normValue * 136f
                     val selRad = selDeg * PI / 180.0
                     val thumbCenter = Offset(
                         cx + (radius * cos(selRad)).toFloat(),
@@ -239,61 +260,62 @@ fun LumiaRadialDialsOverlay(
                     )
                     drawCircle(
                         color = LumiaColors.PureBlack,
-                        radius = if (isFocusedRing) 11.dp.toPx() else 8.dp.toPx(),
+                        radius = if (isFocusedRing) 10.5.dp.toPx() else 7.5.dp.toPx(),
                         center = thumbCenter
                     )
                     drawCircle(
                         color = if (isFocusedRing) LumiaColors.LumiaCyan else Color.White,
-                        radius = if (isFocusedRing) 11.dp.toPx() else 8.dp.toPx(),
+                        radius = if (isFocusedRing) 10.5.dp.toPx() else 7.5.dp.toPx(),
                         center = thumbCenter,
-                        style = Stroke(width = 2.4.dp.toPx())
+                        style = Stroke(width = 2.3.dp.toPx())
                     )
                     drawCircle(
                         color = if (isFocusedRing) LumiaColors.LumiaCyan else Color.White,
-                        radius = 3.5.dp.toPx(),
+                        radius = 3.2.dp.toPx(),
                         center = thumbCenter
                     )
                 }
             }
 
-            // Crisp Metro Readout HUD Pill at upper-center above arcs
+            // Crisp Metro Readout HUD positioned cleanly BELOW the top bar (zero collision with Color Badge!)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 84.dp)
+                    .statusBarsPadding()
+                    .padding(top = 74.dp)
                     .background(LumiaColors.MetroGlassHeavy, RoundedCornerShape(2.dp))
-                    .border(1.dp, LumiaColors.LumiaCyan.copy(alpha = 0.8f), RoundedCornerShape(2.dp))
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .border(1.dp, LumiaColors.LumiaCyan.copy(alpha = 0.85f), RoundedCornerShape(2.dp))
+                    .padding(horizontal = 18.dp, vertical = 8.dp)
             ) {
                 Text(
                     text = activeForReadout.fullName.uppercase(),
                     color = LumiaColors.LumiaCyan,
                     fontSize = 10.sp,
                     letterSpacing = 1.5.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.SemiBold
                 )
                 Text(
                     text = currentLabelForDial(activeForReadout, uiState),
                     color = Color.White,
-                    fontSize = 22.sp,
+                    fontSize = 21.sp,
                     fontWeight = FontWeight.Light
                 )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.padding(top = 4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier.padding(top = 5.dp)
                 ) {
                     Text(
                         text = "ĐẶT LẠI AUTO",
                         color = LumiaColors.LumiaAmber,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable { onResetAll() }
                     )
                     Text(
                         text = "ĐÓNG",
                         color = LumiaColors.MutedText,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.clickable { onDismiss() }
                     )
@@ -314,7 +336,7 @@ private fun tickCountForDial(dial: LumiaDialType): Int = when (dial) {
 private fun currentNormalizedForDial(dial: LumiaDialType, uiState: CameraUiState): Float {
     val m = uiState.manualControls
     return when (dial) {
-        LumiaDialType.WB -> WB_STEPS.indexOf(m.whiteBalance).coerceAtLeast(0).toFloat() / (WB_STEPS.lastIndex)
+        LumiaDialType.WB -> WB_STEPS.indexOf(m.whiteBalance).coerceAtLeast(0).toFloat() / WB_STEPS.lastIndex
         LumiaDialType.FOCUS -> {
             val f = m.focusNormalized
             if (f == null) 0f else (0.125f + f * 0.875f).coerceIn(0f, 1f)
@@ -343,15 +365,17 @@ private fun applyNormalizedToDial(
     onSetIso: (Int?) -> Unit,
     onSetShutter: (Long?) -> Unit,
     onSetEv: (Int) -> Unit
-) {
-    when (dial) {
+): Int {
+    return when (dial) {
         LumiaDialType.WB -> {
             val idx = (norm * WB_STEPS.lastIndex).roundToInt().coerceIn(0, WB_STEPS.lastIndex)
             onSetWb(WB_STEPS[idx])
+            idx
         }
         LumiaDialType.FOCUS -> {
             val idx = (norm * FOCUS_STEPS.lastIndex).roundToInt().coerceIn(0, FOCUS_STEPS.lastIndex)
             onSetFocus(FOCUS_STEPS[idx])
+            idx
         }
         LumiaDialType.ISO -> {
             val idx = (norm * ISO_STEPS.lastIndex).roundToInt().coerceIn(0, ISO_STEPS.lastIndex)
@@ -359,14 +383,17 @@ private fun applyNormalizedToDial(
             val range = uiState.topology?.isoRange
             val clamped = if (chosen != null && range != null) chosen.coerceIn(range.lower, range.upper) else chosen
             onSetIso(clamped)
+            idx
         }
         LumiaDialType.SHUTTER -> {
             val idx = (norm * SHUTTER_STEPS_NS.lastIndex).roundToInt().coerceIn(0, SHUTTER_STEPS_NS.lastIndex)
             onSetShutter(SHUTTER_STEPS_NS[idx])
+            idx
         }
         LumiaDialType.EV -> {
             val idx = (norm * EV_STEPS.lastIndex).roundToInt().coerceIn(0, EV_STEPS.lastIndex)
             onSetEv(EV_STEPS[idx])
+            idx
         }
     }
 }
