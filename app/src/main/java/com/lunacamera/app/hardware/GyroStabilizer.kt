@@ -8,13 +8,27 @@ import android.hardware.SensorManager
 import kotlin.math.exp
 import kotlin.math.sqrt
 
+data class StabilizedPose(
+    val offsetX: Float,
+    val offsetY: Float,
+    val rollDeg: Float,
+    val velYawRadPerSec: Float,
+    val velPitchRadPerSec: Float
+)
+
 /**
- * High-Frequency Gyroscope Engine (TDD Sections 4.2 & 5):
- * - Reads TYPE_GYROSCOPE_UNCALIBRATED (fallback TYPE_GYROSCOPE) at SENSOR_DELAY_FASTEST (~200Hz).
- * - Powers 3-axis Software Gyro-EIS (offsetX, offsetY, rollDeg) with smooth high-pass decay.
- * - Exposes instantaneous angular velocity (velYawRadPerSec, velPitchRadPerSec) for
- *   12-strip Rolling Shutter Compensation (jello-effect removal) in OpenGL ES 3.0.
- * - Exposes smoothed shakeMagnitudeRadPerSec for iQOO Z10x 1/20s (50ms) Gyro Shutter Lock.
+ * Precision 3-Axis Gyroscope Software EIS Engine (v13.0).
+ *
+ * Key fixes for vivo iQOO Z10x 5G (and non-OIS hardware):
+ * 1. Corrected Android Right-Handed Sensor Axis Sign Conventions:
+ *    - Positive Yaw (wy, rear camera pans right) -> world moves left -> shift image RIGHT (+offsetX).
+ *    - Positive Pitch (wx, rear camera tilts down) -> world moves up -> shift image DOWN (-offsetY).
+ *    - Positive Roll (wz, phone turns CCW) -> world turns CW -> rotate image CCW (+rollDeg).
+ * 2. 32-Slot Timestamp Ring Buffer: matches ~35ms Camera2 ISP pipeline delay so stabilization
+ *    cancels shake strictly in-phase with the frame being rendered.
+ * 3. Exact Optical FOV Gain: converts radians directly to OpenGL NDC using the camera's real
+ *    focal length and physical sensor dimensions (tan(FOV/2)).
+ * 4. Critically-damped high-pass trajectory smoothing (tau = 0.45s) inside 1.18x overscan margin.
  */
 class GyroStabilizer(context: Context) : SensorEventListener {
 
@@ -28,33 +42,44 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         private set
 
     @Volatile
-    var offsetX: Float = 0f
-        private set
-
-    @Volatile
-    var offsetY: Float = 0f
-        private set
-
-    @Volatile
-    var rollDeg: Float = 0f
-        private set
-
-    @Volatile
-    var velYawRadPerSec: Float = 0f
-        private set
-
-    @Volatile
-    var velPitchRadPerSec: Float = 0f
-        private set
-
-    @Volatile
     var shakeMagnitudeRadPerSec: Float = 0f
         private set
+
+    // Optical NDC gain = 1 / tan(FOV/2) in portrait orientation (updated from CameraCharacteristics)
+    @Volatile
+    private var ndcGainX: Float = 2.45f
+    @Volatile
+    private var ndcGainY: Float = 1.48f
 
     private var lastTimestampNs: Long = 0L
     private var integratedYawRad: Float = 0f
     private var integratedPitchRad: Float = 0f
     private var integratedRollRad: Float = 0f
+    private var smoothVelYaw: Float = 0f
+    private var smoothVelPitch: Float = 0f
+
+    // Lock-free-style synchronized 32-entry ring buffer (~160ms history at 200Hz)
+    private val ringLock = Any()
+    private val ringSize = 32
+    private val ringTs = LongArray(ringSize)
+    private val ringOffX = FloatArray(ringSize)
+    private val ringOffY = FloatArray(ringSize)
+    private val ringRoll = FloatArray(ringSize)
+    private val ringVelYaw = FloatArray(ringSize)
+    private val ringVelPitch = FloatArray(ringSize)
+    private var ringHead = 0
+    private var ringCount = 0
+
+    fun setOpticalFov(focalLengthMm: Float, sensorWidthMm: Float, sensorHeightMm: Float) {
+        if (focalLengthMm <= 0f || sensorWidthMm <= 0f || sensorHeightMm <= 0f) return
+        // In portrait orientation, camera sensor height is horizontal on screen and sensor width is vertical
+        val halfTanX = (sensorHeightMm * 0.5f) / focalLengthMm
+        val halfTanY = (sensorWidthMm * 0.5f) / focalLengthMm
+        if (halfTanX > 0.1f && halfTanY > 0.1f) {
+            ndcGainX = (1.0f / halfTanX).coerceIn(1.2f, 3.6f)
+            ndcGainY = (1.0f / halfTanY).coerceIn(1.0f, 3.0f)
+        }
+    }
 
     fun start() {
         if (gyroSensor == null || isEnabled) return
@@ -75,12 +100,46 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         integratedYawRad = 0f
         integratedPitchRad = 0f
         integratedRollRad = 0f
-        offsetX = 0f
-        offsetY = 0f
-        rollDeg = 0f
-        velYawRadPerSec = 0f
-        velPitchRadPerSec = 0f
+        smoothVelYaw = 0f
+        smoothVelPitch = 0f
         shakeMagnitudeRadPerSec = 0f
+        synchronized(ringLock) {
+            ringHead = 0
+            ringCount = 0
+        }
+    }
+
+    /**
+     * Samples the stabilized pose delayed by `ispLatencyNs` (~35ms) to match the exact exposure
+     * moment of the Camera2 frame arriving on SurfaceTexture.
+     */
+    fun sampleDelayedPose(ispLatencyNs: Long = 35_000_000L): StabilizedPose {
+        synchronized(ringLock) {
+            if (ringCount == 0) {
+                return StabilizedPose(0f, 0f, 0f, 0f, 0f)
+            }
+            val latestIdx = (ringHead - 1 + ringSize) % ringSize
+            val targetTs = ringTs[latestIdx] - ispLatencyNs
+
+            var bestIdx = latestIdx
+            var bestDiff = Long.MAX_VALUE
+            val count = ringCount.coerceAtMost(ringSize)
+            for (i in 0 until count) {
+                val idx = (ringHead - 1 - i + ringSize) % ringSize
+                val diff = kotlin.math.abs(ringTs[idx] - targetTs)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    bestIdx = idx
+                }
+            }
+            return StabilizedPose(
+                offsetX = ringOffX[bestIdx],
+                offsetY = ringOffY[bestIdx],
+                rollDeg = ringRoll[bestIdx],
+                velYawRadPerSec = ringVelYaw[bestIdx],
+                velPitchRadPerSec = ringVelPitch[bestIdx]
+            )
+        }
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -97,7 +156,6 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         lastTimestampNs = ts
         if (dt <= 0f || dt > 0.1f) return
 
-        // Subtract drift bias if uncalibrated gyro provides values[3..5]
         val wx = if (type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED && event.values.size >= 6) {
             event.values[0] - event.values[3]
         } else {
@@ -114,23 +172,35 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             event.values[2]
         }
 
-        // Low-pass smooth instantaneous angular velocity for Rolling Shutter Mesh Warp
-        velPitchRadPerSec = velPitchRadPerSec * 0.65f + wx * 0.35f
-        velYawRadPerSec = velYawRadPerSec * 0.65f + wy * 0.35f
+        // Low-pass smooth angular velocity for Rolling Shutter Mesh Warp
+        smoothVelPitch = smoothVelPitch * 0.60f + wx * 0.40f
+        smoothVelYaw = smoothVelYaw * 0.60f + wy * 0.40f
 
         val mag = sqrt(wx * wx + wy * wy + wz * wz)
-        shakeMagnitudeRadPerSec = shakeMagnitudeRadPerSec * 0.75f + mag * 0.25f
+        shakeMagnitudeRadPerSec = shakeMagnitudeRadPerSec * 0.72f + mag * 0.28f
 
-        // Exponential high-pass decay (tau = 0.28s): cancels hand shake while following smooth panning
-        val decay = exp((-dt / 0.28f).toDouble()).toFloat()
+        // Smooth high-pass decay (tau = 0.45s): absorbs walking & hand-shake jitter while smoothly tracking panning
+        val decay = exp((-dt / 0.45f).toDouble()).toFloat()
         integratedPitchRad = integratedPitchRad * decay + wx * dt
         integratedYawRad = integratedYawRad * decay + wy * dt
         integratedRollRad = integratedRollRad * decay + wz * dt
 
-        val maxShift = 0.088f
-        offsetX = (-integratedYawRad * 1.45f).coerceIn(-maxShift, maxShift)
-        offsetY = (integratedPitchRad * 1.45f).coerceIn(-maxShift, maxShift)
-        rollDeg = Math.toDegrees(-integratedRollRad.toDouble()).toFloat().coerceIn(-3.5f, 3.5f)
+        // Corrected right-handed signs & exact optical FOV gain (clamped safely inside 1.18x overscan!)
+        val maxShift = 0.140f
+        val offX = (integratedYawRad * ndcGainX).coerceIn(-maxShift, maxShift)
+        val offY = (-integratedPitchRad * ndcGainY).coerceIn(-maxShift, maxShift)
+        val roll = Math.toDegrees(integratedRollRad.toDouble()).toFloat().coerceIn(-4.2f, 4.2f)
+
+        synchronized(ringLock) {
+            ringTs[ringHead] = ts
+            ringOffX[ringHead] = offX
+            ringOffY[ringHead] = offY
+            ringRoll[ringHead] = roll
+            ringVelYaw[ringHead] = smoothVelYaw
+            ringVelPitch[ringHead] = smoothVelPitch
+            ringHead = (ringHead + 1) % ringSize
+            if (ringCount < ringSize) ringCount++
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {

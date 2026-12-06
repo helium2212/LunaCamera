@@ -141,16 +141,27 @@ object CanonPhotoProcessor {
 
         bitmap = orientAndMirrorMutable(bitmap, exifOrientation, options.mirrorHorizontal)
 
-        // Stage 1: Smart ISO-Adaptive Bilateral Denoise (SKIPPED in bright daylight ISO <= 160 for blazing-fast save!)
-        val isLowLight = options.isNightSight || options.capturedIso >= 800
-        if (options.capturedIso > 160 || options.isNightSight) {
-            val nightBoost = if (options.isNightSight) 1.25f else 1.0f
+        // Stage 1: Enhanced ISO- & Shadow-Adaptive 2-Pass Bilateral Denoise (v13.0)
+        // Always runs clean chroma+gentle luma pass from ISO >= 100; runs a 2nd shadow-cleaning pass at ISO >= 500 or Night!
+        val isLowLight = options.isNightSight || options.capturedIso >= 600
+        if (options.capturedIso >= 100 || options.isNightSight) {
+            val nightBoost = if (options.isNightSight) 1.30f else 1.12f
+            val effIso = if (options.isNightSight) max(options.capturedIso, 950) else options.capturedIso
             applyAdaptiveLumaChromaDenoiseParallel(
                 bitmap = bitmap,
-                capturedIso = if (options.isNightSight) max(options.capturedIso, 900) else options.capturedIso,
+                capturedIso = effIso,
                 lumaScale = options.sensorLumaDenoiseScale * nightBoost,
-                chromaScale = options.sensorChromaDenoiseScale * (if (options.isNightSight) 1.35f else 1.0f)
+                chromaScale = options.sensorChromaDenoiseScale * (if (isLowLight) 1.45f else 1.18f)
             )
+            // Second targeted shadow & chroma polish pass in indoor/night lighting (kills stubborn grain without blurring edges!)
+            if (isLowLight) {
+                applyAdaptiveLumaChromaDenoiseParallel(
+                    bitmap = bitmap,
+                    capturedIso = (effIso * 0.75f).toInt(),
+                    lumaScale = options.sensorLumaDenoiseScale * 0.72f,
+                    chromaScale = options.sensorChromaDenoiseScale * 1.40f
+                )
+            }
         }
 
         // Stage 2: Unified 16MP Pipeline (Pixel Binning for >16.5MP sensors + NEON Super-Resolution Interpolation for 12MP sensors like iQOO Z10x!)
@@ -696,7 +707,7 @@ object CanonPhotoProcessor {
             else -> 19f
         }
         // Keep luma sigma tight (<= 18f) to guarantee razor-sharp edges; keep chroma sigma strong to kill color noise!
-        val baseLumaSigma = (rawLumaSigma * lumaScale).coerceIn(5f, 18f)
+        val baseLumaSigma = (rawLumaSigma * lumaScale).coerceIn(6f, 23f)
         val chromaSigma = (20f + (capturedIso / 45f) * chromaScale).coerceIn(22f, 54f)
 
         val jobs = (0 until cores).map { band ->
@@ -1062,8 +1073,14 @@ object CanonPhotoProcessor {
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
         val rowsPerBand = (h + cores - 1) / cores
         // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
-        val nightShadowBoost = if (isNightMode) 0.28f else 0f
-        val shadowGain = ((if (enableSmartHdr) 0.22f * hdrStrength else 0f) + nightShadowBoost + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.68f)
+        // Software Light-Gathering Boost: lifts shadows & lower-midtones cleanly in dim light while keeping highlights unclipped
+        val isoLightBoost = when {
+            isNightMode -> 0.44f
+            capturedIso >= 500 -> 0.24f
+            capturedIso >= 250 -> 0.10f
+            else -> 0.0f
+        }
+        val shadowGain = ((if (enableSmartHdr) 0.24f * hdrStrength else 0f) + isoLightBoost + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.85f)
         val highlightCompress = ((if (enableSmartHdr) 0.30f * hdrStrength else 0f) + (if (isNightMode) 0.16f else 0f)).coerceAtMost(0.48f)
         // Midtone optical clarity punch (makes photos look crisp & glass-clear)
         val clarityAmount = ((if (portraitBoost) 0.14f else 0.22f) * sensorClarityScale).coerceIn(0.08f, 0.30f)

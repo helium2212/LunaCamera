@@ -19,6 +19,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import com.lunacamera.app.hardware.GyroStabilizer
+import com.lunacamera.app.hardware.StabilizedPose
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -64,6 +65,7 @@ class LunaGlVideoRenderer {
     private var uTexelSizeLoc: Int = -1
     private var uCinemaBarsLoc: Int = -1
     private var uRollingSkewLoc: Int = -1
+    private var uVideoDenoiseLoc: Int = -1
     private var uSTextureLoc: Int = -1
     private var uLutTexLoc: Int = -1
     private var lut3DSupported: Boolean = false
@@ -89,6 +91,7 @@ class LunaGlVideoRenderer {
     @Volatile
     private var softwareEisEnabled: Boolean = false
     private var gyroStabilizer: GyroStabilizer? = null
+    private var currentFramePose: StabilizedPose = StabilizedPose(0f, 0f, 0f, 0f, 0f)
     @Volatile
     private var thermalGuardActive: Boolean = false
 
@@ -394,6 +397,7 @@ class LunaGlVideoRenderer {
         uTexelSizeLoc = GLES30.glGetUniformLocation(programId, "uTexelSize")
         uCinemaBarsLoc = GLES30.glGetUniformLocation(programId, "uCinemaBars")
         uRollingSkewLoc = GLES30.glGetUniformLocation(programId, "uRollingSkew")
+        uVideoDenoiseLoc = GLES30.glGetUniformLocation(programId, "uVideoDenoise")
         uLutTexLoc = GLES30.glGetUniformLocation(programId, "sLut3D")
         if (lut3DSupported && uLutTexLoc >= 0) {
             for (m in 0 until lutTextureIds.size) {
@@ -463,12 +467,12 @@ class LunaGlVideoRenderer {
 
         val eis = gyroStabilizer
         val useEis = softwareEisEnabled && eis != null && eis.isEnabled
-        val eisZoom = if (useEis) 1.14f else 1.0f
+        val eisZoom = if (useEis) 1.18f else 1.0f
 
         Matrix.setIdentityM(outMvp, 0)
-        if (useEis && eis != null) {
-            Matrix.translateM(outMvp, 0, eis.offsetX, eis.offsetY, 0f)
-            Matrix.rotateM(outMvp, 0, eis.rollDeg, 0f, 0f, 1f)
+        if (useEis) {
+            Matrix.translateM(outMvp, 0, currentFramePose.offsetX, currentFramePose.offsetY, 0f)
+            Matrix.rotateM(outMvp, 0, currentFramePose.rollDeg, 0f, 0f, 1f)
         }
         if (isFrontMirrored) {
             Matrix.scaleM(outMvp, 0, -scaleX * eisZoom, scaleY * eisZoom, 1f)
@@ -495,13 +499,13 @@ class LunaGlVideoRenderer {
 
         val eis = gyroStabilizer
         val useEis = softwareEisEnabled && eis != null && eis.isEnabled
-        val eisZoom = if (useEis) 1.14f else 1.0f
+        val eisZoom = if (useEis) 1.18f else 1.0f
 
         Matrix.setIdentityM(outMvp, 0)
-        if (useEis && eis != null) {
-            // Map portrait gyro offsets into landscape encoder space
-            Matrix.translateM(outMvp, 0, eis.offsetY, -eis.offsetX, 0f)
-            Matrix.rotateM(outMvp, 0, eis.rollDeg, 0f, 0f, 1f)
+        if (useEis) {
+            // Map portrait stabilized pose into landscape encoder space (sensor rotated 90 deg)
+            Matrix.translateM(outMvp, 0, -currentFramePose.offsetY, currentFramePose.offsetX, 0f)
+            Matrix.rotateM(outMvp, 0, currentFramePose.rollDeg, 0f, 0f, 1f)
         }
         Matrix.scaleM(outMvp, 0, scaleX * eisZoom, scaleY * eisZoom, 1f)
 
@@ -518,6 +522,12 @@ class LunaGlVideoRenderer {
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
+        val eis = gyroStabilizer
+        currentFramePose = if (softwareEisEnabled && eis != null && eis.isEnabled) {
+            eis.sampleDelayedPose(35_000_000L)
+        } else {
+            StabilizedPose(0f, 0f, 0f, 0f, 0f)
+        }
 
         // 1. Render on-screen Portrait Preview
         buildPreviewMvpMatrix(previewMvp)
@@ -585,15 +595,17 @@ class LunaGlVideoRenderer {
         GLES30.glUniform2f(uTexelSizeLoc, 1f / viewportW.toFloat(), 1f / viewportH.toFloat())
         GLES30.glUniform1f(uCinemaBarsLoc, if (params.cinemaScope235 && isRecorderTarget) 0.122f else 0.0f)
 
-        // 12-strip Rolling Shutter Compensation (TDD Section 5): shear strips opposite to gyro angular velocity
+        // 12-strip Rolling Shutter Compensation with corrected right-handed signs
         val eis = gyroStabilizer
         if (softwareEisEnabled && eis != null && eis.isEnabled) {
-            // Typical mobile rolling shutter readout skew ~18ms
-            val skewX = (-eis.velYawRadPerSec * 0.018f * 1.2f).coerceIn(-0.045f, 0.045f)
-            val skewY = (eis.velPitchRadPerSec * 0.018f * 1.2f).coerceIn(-0.045f, 0.045f)
+            val skewX = (currentFramePose.velYawRadPerSec * 0.016f * 1.15f).coerceIn(-0.042f, 0.042f)
+            val skewY = (-currentFramePose.velPitchRadPerSec * 0.016f * 1.15f).coerceIn(-0.042f, 0.042f)
             GLES30.glUniform2f(uRollingSkewLoc, skewX, skewY)
         } else {
             GLES30.glUniform2f(uRollingSkewLoc, 0.0f, 0.0f)
+        }
+        if (uVideoDenoiseLoc >= 0) {
+            GLES30.glUniform1f(uVideoDenoiseLoc, if (thermalGuardActive) 0.0f else params.videoDenoiseStrength)
         }
 
         if (lut3DSupported && uLutTexLoc >= 0) {
@@ -667,6 +679,7 @@ uniform float uHighlightRoll;
 uniform float uSharpen;
 uniform vec2 uTexelSize;
 uniform float uCinemaBars;
+uniform float uVideoDenoise;
 uniform lowp sampler3D sLut3D;
 
 vec3 rgb2hsv(vec3 c) {
@@ -692,6 +705,21 @@ void main() {
     }
 
     vec3 col = texture(sTexture, vTexCoord).rgb;
+
+    // Real-time GPU Edge-Preserving Spatial Denoiser for low-light / PureVideo (zero frame drop)
+    if (uVideoDenoise > 0.01) {
+        vec3 dnN = texture(sTexture, vTexCoord + vec2(0.0, uTexelSize.y * 1.5)).rgb;
+        vec3 dnS = texture(sTexture, vTexCoord - vec2(0.0, uTexelSize.y * 1.5)).rgb;
+        vec3 dnE = texture(sTexture, vTexCoord + vec2(uTexelSize.x * 1.5, 0.0)).rgb;
+        vec3 dnW = texture(sTexture, vTexCoord - vec2(uTexelSize.x * 1.5, 0.0)).rgb;
+        float sigma = 0.055 + uVideoDenoise * 0.065;
+        float wN = exp(-dot(dnN - col, dnN - col) / (sigma * sigma));
+        float wS = exp(-dot(dnS - col, dnS - col) / (sigma * sigma));
+        float wE = exp(-dot(dnE - col, dnE - col) / (sigma * sigma));
+        float wW = exp(-dot(dnW - col, dnW - col) / (sigma * sigma));
+        vec3 filtered = (col * 1.5 + dnN * wN + dnS * wS + dnE * wE + dnW * wW) / (1.5 + wN + wS + wE + wW);
+        col = mix(col, filtered, clamp(uVideoDenoise, 0.0, 0.85));
+    }
 
     // FidelityFX-inspired Contrast Adaptive Sharpening (CAS) for razor-sharp, halo-free 4K/1080p video
     if (uSharpen > 0.01) {

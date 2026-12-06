@@ -314,7 +314,8 @@ class LunaCameraEngine(
                 cinemaScope235 = (currentSettings.videoAspectRatio == VideoAspectRatio.CINEMA_235),
                 shadowSliderOffset = currentManual.shadowSliderBias * 0.45f,
                 sensorCasScale = sensorTune.videoCasScale,
-                sensorHighlightRollBoost = sensorTune.videoHighlightRollBoost
+                sensorHighlightRollBoost = sensorTune.videoHighlightRollBoost,
+                videoDenoiseStrength = if (lastSensorIso >= 500) 0.42f else if (lastSensorIso >= 250) 0.18f else 0.0f
             )
         } else {
             val effectiveStyle = if (currentMode == CaptureMode.PORTRAIT) {
@@ -397,6 +398,12 @@ class LunaCameraEngine(
 
         val previewBufferSize = chooseOptimalStreamSize(chars)
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (isFrontCamera) 270 else 90
+        val focalMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
+        val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (physSize != null) {
+            gyroStabilizer.setOpticalFov(focalMm, physSize.width, physSize.height)
+        }
+        updateSoftwareEisState()
 
         val glInput = glRenderer.initialize(
             previewSurface = displaySurface,
@@ -651,7 +658,17 @@ class LunaCameraEngine(
             if (profile.enableOisByDefault && oisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
                 builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
             }
-            if (currentMode == CaptureMode.VIDEO && profile.enableEisByDefault) {
+            val usingCustomSoftwareEis = currentMode == CaptureMode.VIDEO &&
+                !isFrontCamera &&
+                (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
+
+            if (currentMode == CaptureMode.VIDEO && usingCustomSoftwareEis) {
+                // CRITICAL FIX: Turn OFF HAL EIS on iQOO Z10x so Hardware EIS and Software Gyro-EIS NEVER fight each other!
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+            } else if (currentMode == CaptureMode.VIDEO && profile.enableEisByDefault) {
                 val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     profile.usePreviewStabilizationApi33 &&
@@ -670,14 +687,30 @@ class LunaCameraEngine(
             }
         }
 
-        // 3. Video FPS target locking (30fps / 60fps)
+        // 3. Hardware Light-Gathering FPS Range Tuning:
+        // - Standard Video: lock constant FPS (30/60) for smooth motion.
+        // - PureVideo Night Video: allow variable [15..30] so sensor can expose 2x longer (66ms) in the dark!
+        // - Photo / Night Sight: allow variable [10..30] / [12..30] so sensor gathers up to 3x more light!
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
         if (currentMode == CaptureMode.VIDEO) {
             val targetFps = currentVideoQuality.fps
-            val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-            val exact = ranges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
-                ?: ranges.firstOrNull { it.upper == targetFps }
-                ?: Range(30, 30)
-            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, exact)
+            val chosen = if (currentVideoSubMode == LunaVideoSubMode.PURE_VIDEO && targetFps <= 30) {
+                fpsRanges.filter { it.upper == 30 && it.lower <= 15 }.minByOrNull { it.lower }
+                    ?: fpsRanges.firstOrNull { it.upper == 30 }
+                    ?: Range(15, 30)
+            } else {
+                fpsRanges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+                    ?: fpsRanges.firstOrNull { it.upper == targetFps }
+                    ?: Range(30, 30)
+            }
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosen)
+        } else if (fpsRanges.isNotEmpty()) {
+            val lowLightRange = fpsRanges
+                .filter { it.upper >= 30 && it.lower <= 15 }
+                .minByOrNull { it.lower }
+            if (lowLightRange != null) {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, lowLightRange)
+            }
         }
 
         // 4. Zoom Ratio & Uncropped Max Resolution Mode
@@ -720,7 +753,11 @@ class LunaCameraEngine(
                 FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
             }
             builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
-            val clampedEv = currentManual.evCompensationSteps.coerceIn(topology.evRange.lower, topology.evRange.upper)
+            val autoNightEvBoost = if (currentMode == CaptureMode.NIGHT_SIGHT && currentManual.evCompensationSteps == 0) {
+                (0.5f / topology.evStep.coerceAtLeast(0.1f)).toInt().coerceIn(1, 3)
+            } else 0
+            val clampedEv = (currentManual.evCompensationSteps + autoNightEvBoost)
+                .coerceIn(topology.evRange.lower, topology.evRange.upper)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clampedEv)
         }
 
@@ -856,15 +893,17 @@ class LunaCameraEngine(
             applyHardwareAndManualParameters(captureBuilder, chars, isStillCapture = true)
             // TDD Section 4.2: iQOO Z10x Anti-Blur Gyro Shutter Lock (cap exposure at 1/20s = 50ms when hand shakes)
             val isNonOisDevice = (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
+            val shake = gyroStabilizer.shakeMagnitudeRadPerSec
+            val targetCapNs = if (shake > 0.18f) 50_000_000L else 66_666_666L // 1/20s when shaking, 1/15s (+33% light!) when steady
             val needsGyroShutterCap = isNonOisDevice &&
                 !isFrontCamera &&
                 !isManualExp &&
                 gyroStabilizer.isEnabled &&
-                gyroStabilizer.shakeMagnitudeRadPerSec > 0.16f &&
-                lastSensorExposureNs > 50_000_000L
+                shake > 0.10f &&
+                lastSensorExposureNs > targetCapNs
 
             if (needsGyroShutterCap) {
-                val capNs = 50_000_000L.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
+                val capNs = targetCapNs.coerceIn(topology.exposureTimeRangeNs.lower, topology.exposureTimeRangeNs.upper)
                 val boostRatio = (lastSensorExposureNs.toFloat() / capNs.toFloat()).coerceIn(1.0f, 3.0f)
                 val boostedIso = (lastSensorIso * boostRatio).toInt()
                     .coerceIn(topology.isoRange.lower, topology.isoRange.upper)
@@ -972,7 +1011,7 @@ class LunaCameraEngine(
                         hdrStrength = hdrStrength,
                         shadowSliderBias = currentManual.shadowSliderBias,
                         hasUnderexposedHighlightFrame = hasHighlightFrame,
-                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT),
+                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT) || (lastSensorIso >= 320),
                         sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
                         sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
                         sensorSharpenScale = sensorTune.photoSharpenScale,
