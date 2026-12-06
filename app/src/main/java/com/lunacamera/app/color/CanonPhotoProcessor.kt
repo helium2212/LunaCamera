@@ -868,17 +868,6 @@ object CanonPhotoProcessor {
                         val nr = (fY + 1.402f * fCr).toInt().coerceIn(0, 255)
                         val ng = (fY - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
                         val nb = (fY + 1.772f * fCb).toInt().coerceIn(0, 255)
-                        // Google Night Sight + OPPO Ultra Night: suppress purple/green shadow chroma noise in deep blacks (< 58)
-                        if (isNightMode) {
-                            val nLuma = (nr * 77 + ng * 150 + nb * 29) ushr 8
-                            if (nLuma < 58) {
-                                val desat = ((58 - nLuma) / 58f) * 0.55f
-                                val keep = 1f - desat
-                                nr = (nr * keep + nLuma * desat).toInt().coerceIn(0, 255)
-                                ng = (ng * keep + nLuma * desat).toInt().coerceIn(0, 255)
-                                nb = (nb * keep + nLuma * desat).toInt().coerceIn(0, 255)
-                            }
-                        }
                         outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
                 }
