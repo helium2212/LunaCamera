@@ -30,6 +30,8 @@ import com.lunacamera.app.color.LunaGlVideoRenderer
 import com.lunacamera.app.color.PhotoColorStyle
 import com.lunacamera.app.hardware.CameraDeviceResolver
 import com.lunacamera.app.hardware.DeviceProfile
+import com.lunacamera.app.hardware.GyroStabilizer
+import com.lunacamera.app.hardware.SupportedHardwareTier
 import com.lunacamera.app.hardware.ResolvedCameraTopology
 import com.lunacamera.app.hardware.SensorTuningProfile
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +49,7 @@ class LunaCameraEngine(
     val topology: ResolvedCameraTopology = CameraDeviceResolver.resolve(cameraManager, profile)
 
     private val glRenderer = LunaGlVideoRenderer()
+    private val gyroStabilizer = GyroStabilizer(context)
     private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var cameraThread: HandlerThread? = null
@@ -68,7 +71,7 @@ class LunaCameraEngine(
     private var pendingVideoTarget: PendingVideoTarget? = null
     private var isRecordingInternal: Boolean = false
 
-    private var currentMode: CaptureMode = CaptureMode.PHOTO_12MP
+    private var currentMode: CaptureMode = CaptureMode.PHOTO_16MP
     private var isFrontCamera: Boolean = false
     @Volatile
     private var deviceOrientationDeg: Int = 0
@@ -130,6 +133,7 @@ class LunaCameraEngine(
         if (isRecordingInternal) {
             stopVideoRecording()
         }
+        gyroStabilizer.stop()
         closeCameraInternal()
         glRenderer.release()
         previewDisplaySurface = null
@@ -159,10 +163,7 @@ class LunaCameraEngine(
         currentSettings = settings
         currentBokehAperture = bokehAperture
 
-        if (mode != CaptureMode.FULL_RES_UNCROPPED) {
-            forceStandardFallbackForMaxRes = false
-        }
-
+        updateSoftwareEisState()
         updateShaderForCurrentMode()
 
         if (needsReopen && previewDisplaySurface != null) {
@@ -185,8 +186,23 @@ class LunaCameraEngine(
 
     fun updateSettings(settings: CameraSettings) {
         currentSettings = settings
+        updateSoftwareEisState()
         updateShaderForCurrentMode()
         applyLiveControlsToPreview()
+    }
+
+    private fun updateSoftwareEisState() {
+        val wantSoftwareEis = currentSettings.enableStabilization &&
+            currentMode == CaptureMode.VIDEO &&
+            !isFrontCamera &&
+            (profile.tier == SupportedHardwareTier.VIVO_IQOO_Z10X_CN || !profile.enableOisByDefault)
+        if (wantSoftwareEis) {
+            if (!gyroStabilizer.isEnabled) gyroStabilizer.start()
+            glRenderer.setSoftwareEis(true, gyroStabilizer)
+        } else {
+            if (gyroStabilizer.isEnabled) gyroStabilizer.stop()
+            glRenderer.setSoftwareEis(false, null)
+        }
     }
 
     fun updateBokehAperture(aperture: Float) {
@@ -299,8 +315,8 @@ class LunaCameraEngine(
                 style = effectiveStyle,
                 deviceWarmthBias = sensorTune.canonWarmthBias,
                 manualWbWarmthOffset = wbOffset,
-                hdrActive = hdrActive,
-                shadowSliderOffset = currentManual.shadowSliderBias * 0.45f
+                hdrActive = hdrActive || (currentMode == CaptureMode.NIGHT_SIGHT),
+                shadowSliderOffset = currentManual.shadowSliderBias * 0.45f + (if (currentMode == CaptureMode.NIGHT_SIGHT) 0.14f else 0f)
             )
         }
         glRenderer.updateColorParams(shaderParams)
@@ -429,7 +445,7 @@ class LunaCameraEngine(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (currentMode == CaptureMode.FULL_RES_UNCROPPED && !forceStandardFallbackForMaxRes) {
+                    if (false && !forceStandardFallbackForMaxRes) {
                         forceStandardFallbackForMaxRes = true
                         onStatusMessage?.invoke("Đang dùng luồng độ phân giải gốc chuẩn của cảm biến...")
                         createCameraSession(camera, chars)
@@ -443,7 +459,7 @@ class LunaCameraEngine(
         runCatching {
             camera.createCaptureSession(sessionConfig)
         }.onFailure {
-            if (currentMode == CaptureMode.FULL_RES_UNCROPPED && !forceStandardFallbackForMaxRes) {
+            if (false && !forceStandardFallbackForMaxRes) {
                 forceStandardFallbackForMaxRes = true
                 createCameraSession(camera, chars)
             } else {
@@ -627,7 +643,7 @@ class LunaCameraEngine(
         }
 
         // 4. Zoom Ratio & Uncropped Max Resolution Mode
-        val isFullResMax = currentMode == CaptureMode.FULL_RES_UNCROPPED && !isFrontCamera
+        val isFullResMax = false && !isFrontCamera
         if (isFullResMax &&
             isStillCapture &&
             !forceStandardFallbackForMaxRes &&
@@ -773,14 +789,15 @@ class LunaCameraEngine(
             val isManualExp = currentManual.isoValue != null || currentManual.shutterSpeedNs != null
             val usePixelHighlightBracket = (
                 !isLongExposure &&
-                    currentMode != CaptureMode.FULL_RES_UNCROPPED &&
+                    true &&
                     currentManual.hdrMode == HdrMode.ON &&
                     !isManualExp
                 )
             // Ultra-fast 3-frame Pixel HDR+ (2 base + 1 -1.5 EV highlight frame) or 2-frame fast MFNR
+            val isNight = (currentMode == CaptureMode.NIGHT_SIGHT)
             val burstCount = when {
                 isLongExposure -> 1
-                currentMode == CaptureMode.FULL_RES_UNCROPPED -> 1
+                isNight -> if (profile.enableOisByDefault) 4 else 3
                 usePixelHighlightBracket -> 3
                 else -> 2
             }
@@ -900,21 +917,21 @@ class LunaCameraEngine(
                         hdrStrength = hdrStrength,
                         shadowSliderBias = currentManual.shadowSliderBias,
                         hasUnderexposedHighlightFrame = hasHighlightFrame,
-                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge,
+                        allowMultiFrameMerge = sensorTune.allowMultiFrameMerge || (mode == CaptureMode.NIGHT_SIGHT),
                         sensorLumaDenoiseScale = sensorTune.lumaDenoiseScale,
                         sensorChromaDenoiseScale = sensorTune.chromaDenoiseScale,
                         sensorSharpenScale = sensorTune.photoSharpenScale,
                         sensorClarityScale = sensorTune.clarityScale,
                         sensorDehazeScale = sensorTune.dehazeScale,
-                        targetStandard12Mp = (mode == CaptureMode.PHOTO_12MP && !front),
-                        preserveUncroppedMaxRes = (mode == CaptureMode.FULL_RES_UNCROPPED),
+                        target16MpSuperRes = (!front && (mode == CaptureMode.PHOTO_16MP || mode == CaptureMode.NIGHT_SIGHT)),
+                        isNightSight = (mode == CaptureMode.NIGHT_SIGHT),
                         applyPortraitEnhancement = (mode == CaptureMode.PORTRAIT),
                         applyBokehBlur = (mode == CaptureMode.BOKEH),
                         bokehStrength = bokehStrength,
                         mirrorHorizontal = (front && settings.mirrorFrontPhoto),
                         focusPointNormalizedX = fx,
                         focusPointNormalizedY = fy,
-                        jpegQuality = 93
+                        jpegQuality = 92
                     )
                 )
 
@@ -929,8 +946,8 @@ class LunaCameraEngine(
                 if (savedUri != null) {
                     onMediaSaved?.invoke(savedUri)
                     val msg = when (mode) {
-                        CaptureMode.FULL_RES_UNCROPPED -> "Đã lưu ảnh MAX không crop$hdrSuffix"
-                        CaptureMode.PHOTO_12MP -> "Đã lưu ảnh 12MP+ (Gộp đa điểm ảnh)$hdrSuffix"
+                        CaptureMode.NIGHT_SIGHT -> "Đã lưu ảnh Chụp đêm 16MP$hdrSuffix"
+                        CaptureMode.PHOTO_16MP -> "Đã lưu ảnh 16MP$hdrSuffix"
                         CaptureMode.ULTRAWIDE -> "Đã lưu ảnh góc rộng 0.5x$hdrSuffix"
                         CaptureMode.PORTRAIT -> "Đã lưu ảnh chân dung AI$hdrSuffix"
                         CaptureMode.BOKEH -> "Đã lưu xóa phông f/${"%.1f".format(aperture)}$hdrSuffix"
@@ -1174,12 +1191,9 @@ class LunaCameraEngine(
             return topology.frontMaxSize ?: CameraDeviceResolver.findMaxUncroppedJpegSize(chars).second
         }
         return when (currentMode) {
-            CaptureMode.FULL_RES_UNCROPPED -> {
-                if (forceStandardFallbackForMaxRes) topology.mainStandardLargestSize
-                else topology.mainFullResSize
-            }
             CaptureMode.ULTRAWIDE -> topology.ultraWideMaxSize ?: topology.mainStandard12MpSize
-            CaptureMode.PHOTO_12MP,
+            CaptureMode.PHOTO_16MP,
+            CaptureMode.NIGHT_SIGHT,
             CaptureMode.PORTRAIT,
             CaptureMode.BOKEH -> topology.mainStandardLargestSize
             CaptureMode.VIDEO -> topology.mainStandard12MpSize

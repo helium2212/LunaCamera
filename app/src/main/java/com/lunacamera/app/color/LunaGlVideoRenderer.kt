@@ -18,6 +18,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import com.lunacamera.app.hardware.GyroStabilizer
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -80,6 +81,9 @@ class LunaGlVideoRenderer {
     private var isRecordingActive: Boolean = false
     @Volatile
     private var isFrontMirrored: Boolean = false
+    @Volatile
+    private var softwareEisEnabled: Boolean = false
+    private var gyroStabilizer: GyroStabilizer? = null
 
     // Monotonic presentation timestamp tracking for rock-solid MP4 muxing & TimeShift
     private var recordingStartPtsNs: Long = 0L
@@ -102,6 +106,11 @@ class LunaGlVideoRenderer {
             put(QUAD_COORDS)
             position(0)
         }
+
+    fun setSoftwareEis(enabled: Boolean, stabilizer: GyroStabilizer?) {
+        softwareEisEnabled = enabled
+        gyroStabilizer = stabilizer
+    }
 
     fun updateColorParams(params: ShaderColorParams) {
         shaderParamsRef.set(params)
@@ -385,11 +394,19 @@ class LunaGlVideoRenderer {
             scaleY = viewAspect / imageAspect
         }
 
+        val eis = gyroStabilizer
+        val useEis = softwareEisEnabled && eis != null && eis.isEnabled
+        val eisZoom = if (useEis) 1.14f else 1.0f
+
         Matrix.setIdentityM(outMvp, 0)
+        if (useEis && eis != null) {
+            Matrix.translateM(outMvp, 0, eis.offsetX, eis.offsetY, 0f)
+            Matrix.rotateM(outMvp, 0, eis.rollDeg, 0f, 0f, 1f)
+        }
         if (isFrontMirrored) {
-            Matrix.scaleM(outMvp, 0, -scaleX, scaleY, 1f)
+            Matrix.scaleM(outMvp, 0, -scaleX * eisZoom, scaleY * eisZoom, 1f)
         } else {
-            Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
+            Matrix.scaleM(outMvp, 0, scaleX * eisZoom, scaleY * eisZoom, 1f)
         }
 
         if (!texAlreadyRotated && rotated90or270) {
@@ -409,8 +426,17 @@ class LunaGlVideoRenderer {
             scaleY = recAspect / bufAspect
         }
 
+        val eis = gyroStabilizer
+        val useEis = softwareEisEnabled && eis != null && eis.isEnabled
+        val eisZoom = if (useEis) 1.14f else 1.0f
+
         Matrix.setIdentityM(outMvp, 0)
-        Matrix.scaleM(outMvp, 0, scaleX, scaleY, 1f)
+        if (useEis && eis != null) {
+            // Map portrait gyro offsets into landscape encoder space
+            Matrix.translateM(outMvp, 0, eis.offsetY, -eis.offsetX, 0f)
+            Matrix.rotateM(outMvp, 0, eis.rollDeg, 0f, 0f, 1f)
+        }
+        Matrix.scaleM(outMvp, 0, scaleX * eisZoom, scaleY * eisZoom, 1f)
 
         if (isTexMatrixAlreadyRotated90()) {
             val rot = ((sensorOrientationDeg % 360) + 360) % 360
@@ -632,6 +658,11 @@ void main() {
         col = hsv2rgb(hsv);
 
         float newLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        if (uMode == 2) {
+            // Google Night Sight + OPPO PureVideo: suppress green/purple chroma noise in deep shadows (luma < 0.22)
+            float darkChromaMask = 1.0 - smoothstep(0.03, 0.22, newLuma);
+            col = mix(col, vec3(newLuma), darkChromaMask * 0.58);
+        }
         col += vec3(-0.006, 0.002, 0.010) * pow(1.0 - newLuma, 3.0);
         col += vec3(0.008, 0.003, -0.004) * pow(newLuma, 3.0);
     } else if (uMode == 4) {

@@ -60,15 +60,15 @@ object CanonPhotoProcessor {
         val sensorSharpenScale: Float = 1.0f,
         val sensorClarityScale: Float = 1.0f,
         val sensorDehazeScale: Float = 1.0f,
-        val targetStandard12Mp: Boolean,
-        val preserveUncroppedMaxRes: Boolean,
+        val target16MpSuperRes: Boolean = true,
+        val isNightSight: Boolean = false,
         val applyPortraitEnhancement: Boolean,
         val applyBokehBlur: Boolean,
         val bokehStrength: Float,
         val mirrorHorizontal: Boolean,
         val focusPointNormalizedX: Float = 0.5f,
         val focusPointNormalizedY: Float = 0.45f,
-        val jpegQuality: Int = 93
+        val jpegQuality: Int = 92
     )
 
     private val aiSegmenter by lazy {
@@ -129,48 +129,44 @@ object CanonPhotoProcessor {
         var bitmap = BitmapFactory.decodeByteArray(baseBytes, 0, baseBytes.size, decodeOpts)
             ?: return baseBytes
 
-        // Stage 0B: Tight Edge-Safe MFNR Merge ONLY on OIS-equipped main sensors (never smears non-OIS iQOO Z10x!)
-        if (baseExtraFrames.isNotEmpty() && !options.preserveUncroppedMaxRes) {
+        // Stage 0B: Tight Edge-Safe MFNR Merge on OIS sensors OR Night Sight low-light bursts
+        if (baseExtraFrames.isNotEmpty()) {
             alignAndMergeBurstFramesInPlace(bitmap, baseExtraFrames, options.capturedIso)
         }
 
-        // Stage 0C: Pixel HDR+ Exposure Fusion (blends unclipped highlights > 208 from underexposed frame)
-        if (highlightFrameBytes != null && options.enableSmartHdr && !options.preserveUncroppedMaxRes) {
+        // Stage 0C: Pixel HDR+ Exposure Fusion (blends unclipped highlights from underexposed frame)
+        if (highlightFrameBytes != null && options.enableSmartHdr) {
             fuseUnderexposedHighlightsInPlace(bitmap, highlightFrameBytes)
         }
 
         bitmap = orientAndMirrorMutable(bitmap, exifOrientation, options.mirrorHorizontal)
 
-        // Stage 1: True Area-Averaging Multi-Pixel Binning (Supersampling -> crisp 12MP)
-        if (options.targetStandard12Mp && !options.preserveUncroppedMaxRes) {
-            val pixels = bitmap.width.toLong() * bitmap.height.toLong()
-            if (pixels > 12_350_000L) {
-                val scale = sqrt(12_000_000.0 / pixels.toDouble())
-                val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1000)
-                val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1000)
-                val binned = fastNativePixelBin12Mp(bitmap, targetW, targetH)
-                if (binned !== bitmap) {
-                    bitmap.recycle()
-                    bitmap = binned
-                }
-            }
+        // Stage 1: Smart ISO-Adaptive Bilateral Denoise (SKIPPED in bright daylight ISO <= 160 for blazing-fast save!)
+        val isLowLight = options.isNightSight || options.capturedIso >= 800
+        if (options.capturedIso > 160 || options.isNightSight) {
+            val nightBoost = if (options.isNightSight) 1.25f else 1.0f
+            applyAdaptiveLumaChromaDenoiseParallel(
+                bitmap = bitmap,
+                capturedIso = if (options.isNightSight) max(options.capturedIso, 900) else options.capturedIso,
+                lumaScale = options.sensorLumaDenoiseScale * nightBoost,
+                chromaScale = options.sensorChromaDenoiseScale * (if (options.isNightSight) 1.35f else 1.0f)
+            )
         }
 
-        // Stage 2: ISO- & Shadow-Adaptive Bilateral Luminance + Chroma Denoising
-        if (!options.preserveUncroppedMaxRes) {
-            applyAdaptiveLumaChromaDenoiseParallel(
-                bitmap = bitmap,
-                capturedIso = options.capturedIso,
-                lumaScale = options.sensorLumaDenoiseScale,
-                chromaScale = options.sensorChromaDenoiseScale
-            )
-        } else {
-            applyAdaptiveLumaChromaDenoiseParallel(
-                bitmap = bitmap,
-                capturedIso = (options.capturedIso * 0.55f).toInt(),
-                lumaScale = options.sensorLumaDenoiseScale * 0.85f,
-                chromaScale = options.sensorChromaDenoiseScale
-            )
+        // Stage 2: Unified 16MP Pipeline (Pixel Binning for >16.5MP sensors + NEON Super-Resolution Interpolation for 12MP sensors like iQOO Z10x!)
+        if (options.target16MpSuperRes) {
+            val pixels = bitmap.width.toLong() * bitmap.height.toLong()
+            val target16MpPixels = 16_000_000.0
+            if (pixels > 16_800_000L || pixels in 10_500_000L..15_400_000L) {
+                val scale = sqrt(target16MpPixels / pixels.toDouble())
+                val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1200)
+                val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1200)
+                val resampled = fastNativePixelBin12Mp(bitmap, targetW, targetH)
+                if (resampled !== bitmap) {
+                    bitmap.recycle()
+                    bitmap = resampled
+                }
+            }
         }
 
         // Stage 3: Native Skia Canon EOS Color Calibration Matrix + Saturation
@@ -182,8 +178,7 @@ object CanonPhotoProcessor {
             portraitBoost = options.applyPortraitEnhancement
         )
 
-        // Stage 4: Crystal Clarity (Multi-Scale Local Contrast + Adaptive Dehaze + Balanced Smart HDR +
-        //          Canon Filmic LUT + Post-Denoise Edge-Only Unsharp Mask)
+        // Stage 4: Crystal Clarity + Google Night Sight / OPPO Ultra Night Tone Mapping + Canon Filmic LUT + CAS Sharpening
         applyParallelCrystalClarityHdrAndSharpen(
             bitmap = bitmap,
             style = options.style,
@@ -195,7 +190,7 @@ object CanonPhotoProcessor {
             sensorSharpenScale = options.sensorSharpenScale,
             sensorClarityScale = options.sensorClarityScale,
             sensorDehazeScale = options.sensorDehazeScale,
-            isMaxRes = options.preserveUncroppedMaxRes
+            isNightMode = isLowLight
         )
 
         // Stage 5: Offline AI Subject Segmentation Portrait / Optical Bokeh
@@ -873,6 +868,17 @@ object CanonPhotoProcessor {
                         val nr = (fY + 1.402f * fCr).toInt().coerceIn(0, 255)
                         val ng = (fY - 0.344136f * fCb - 0.714136f * fCr).toInt().coerceIn(0, 255)
                         val nb = (fY + 1.772f * fCb).toInt().coerceIn(0, 255)
+                        // Google Night Sight + OPPO Ultra Night: suppress purple/green shadow chroma noise in deep blacks (< 58)
+                        if (isNightMode) {
+                            val nLuma = (nr * 77 + ng * 150 + nb * 29) ushr 8
+                            if (nLuma < 58) {
+                                val desat = ((58 - nLuma) / 58f) * 0.55f
+                                val keep = 1f - desat
+                                nr = (nr * keep + nLuma * desat).toInt().coerceIn(0, 255)
+                                ng = (ng * keep + nLuma * desat).toInt().coerceIn(0, 255)
+                                nb = (nb * keep + nLuma * desat).toInt().coerceIn(0, 255)
+                            }
+                        }
                         outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }
                 }
@@ -976,7 +982,7 @@ object CanonPhotoProcessor {
         sensorSharpenScale: Float,
         sensorClarityScale: Float,
         sensorDehazeScale: Float,
-        isMaxRes: Boolean
+        isNightMode: Boolean
     ) = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
@@ -1067,16 +1073,16 @@ object CanonPhotoProcessor {
         val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
         val rowsPerBand = (h + cores - 1) / cores
         // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
-        val shadowGain = ((if (enableSmartHdr) 0.22f * hdrStrength else 0f) + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.52f)
-        val highlightCompress = if (enableSmartHdr) 0.30f * hdrStrength else 0f
+        val nightShadowBoost = if (isNightMode) 0.28f else 0f
+        val shadowGain = ((if (enableSmartHdr) 0.22f * hdrStrength else 0f) + nightShadowBoost + shadowSliderBias * 0.55f).coerceIn(-0.28f, 0.68f)
+        val highlightCompress = ((if (enableSmartHdr) 0.30f * hdrStrength else 0f) + (if (isNightMode) 0.16f else 0f)).coerceAtMost(0.48f)
         // Midtone optical clarity punch (makes photos look crisp & glass-clear)
         val clarityAmount = ((if (portraitBoost) 0.14f else 0.22f) * sensorClarityScale).coerceIn(0.08f, 0.30f)
         // Post-denoise edge sharpening scaled gracefully with ISO
         val baseSharpen = when {
             portraitBoost -> 0.30f
-            isMaxRes -> 0.38f
-            capturedIso > 800 -> 0.36f
-            else -> 0.54f
+            isNightMode -> 0.44f
+            else -> 0.56f
         }
         val sharpenAmount = (baseSharpen * sensorSharpenScale).coerceIn(0.18f, 0.72f)
         val sharpenNoiseGate = if (capturedIso > 600) 9 else 5
@@ -1183,6 +1189,17 @@ object CanonPhotoProcessor {
                         } else if (ng > nr + 14 && ng > nb + 14) {
                             ng = max(0, ng - 3)
                             nb = min(255, nb + 4)
+                        }
+                        // Google Night Sight + OPPO Ultra Night: suppress purple/green shadow chroma noise in deep blacks (< 58)
+                        if (isNightMode) {
+                            val nLuma = (nr * 77 + ng * 150 + nb * 29) ushr 8
+                            if (nLuma < 58) {
+                                val desat = ((58 - nLuma) / 58f) * 0.55f
+                                val keep = 1f - desat
+                                nr = (nr * keep + nLuma * desat).toInt().coerceIn(0, 255)
+                                ng = (ng * keep + nLuma * desat).toInt().coerceIn(0, 255)
+                                nb = (nb * keep + nLuma * desat).toInt().coerceIn(0, 255)
+                            }
                         }
                         outBand[outOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                     }

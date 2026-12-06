@@ -7,8 +7,8 @@ import com.lunacamera.app.hardware.DeviceProfile
 import com.lunacamera.app.hardware.ResolvedCameraTopology
 
 enum class CaptureMode(val shortLabel: String, val displayLabel: String) {
-    PHOTO_12MP("Ảnh 12MP+", "Ảnh siêu nét 12MP+"),
-    FULL_RES_UNCROPPED("MAX", "Độ phân giải tối đa"),
+    PHOTO_16MP("Ảnh 16MP", "Ảnh siêu nét 16MP"),
+    NIGHT_SIGHT("Đêm", "Chụp đêm (Night Sight)"),
     ULTRAWIDE("0.5x", "Góc siêu rộng"),
     PORTRAIT("Chân dung", "Chân dung AI"),
     BOKEH("Xóa phông", "Xóa phông quang học"),
@@ -115,13 +115,13 @@ data class CameraUiState(
     val deviceProfile: DeviceProfile = DeviceProfile.detect(),
     val topology: ResolvedCameraTopology? = null,
     val availablePhotoModes: List<CaptureMode> = listOf(
-        CaptureMode.PHOTO_12MP,
-        CaptureMode.FULL_RES_UNCROPPED,
+        CaptureMode.PHOTO_16MP,
+        CaptureMode.NIGHT_SIGHT,
         CaptureMode.PORTRAIT,
         CaptureMode.BOKEH
     ),
-    val currentMode: CaptureMode = CaptureMode.PHOTO_12MP,
-    val lastPhotoMode: CaptureMode = CaptureMode.PHOTO_12MP,
+    val currentMode: CaptureMode = CaptureMode.PHOTO_16MP,
+    val lastPhotoMode: CaptureMode = CaptureMode.PHOTO_16MP,
     val videoSubMode: LunaVideoSubMode = LunaVideoSubMode.STANDARD,
     val isFrontCamera: Boolean = false,
     val deviceOrientationDeg: Int = 0,

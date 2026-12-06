@@ -54,8 +54,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun buildInitialUiState(): CameraUiState {
         val topo = engine.topology
         val photoModes = listOf(
-            CaptureMode.PHOTO_12MP,
-            CaptureMode.FULL_RES_UNCROPPED,
+            CaptureMode.PHOTO_16MP,
+            CaptureMode.NIGHT_SIGHT,
             CaptureMode.PORTRAIT,
             CaptureMode.BOKEH
         )
@@ -77,8 +77,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             deviceProfile = profile,
             topology = topo,
             availablePhotoModes = photoModes,
-            currentMode = CaptureMode.PHOTO_12MP,
-            lastPhotoMode = CaptureMode.PHOTO_12MP,
+            currentMode = CaptureMode.PHOTO_16MP,
+            lastPhotoMode = CaptureMode.PHOTO_16MP,
             videoQuality = defaultQuality,
             supportedVideoQualities = qualities,
             settings = CameraSettings(
@@ -124,7 +124,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (state.isRecording) return
         if (mode == CaptureMode.ULTRAWIDE && state.topology?.effectiveHasUltraWide != true) return
 
-        val forceRear = (mode == CaptureMode.ULTRAWIDE || mode == CaptureMode.FULL_RES_UNCROPPED)
+        val forceRear = (mode == CaptureMode.ULTRAWIDE)
         val nextFront = if (forceRear) false else state.isFrontCamera
         val nextLastPhoto = if (mode != CaptureMode.VIDEO && mode != CaptureMode.ULTRAWIDE) mode else state.lastPhotoMode
         val nextZoom = if (mode == CaptureMode.ULTRAWIDE) {
@@ -147,8 +147,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.isRecording || state.topology?.frontCameraId == null) return
         val nextFront = !state.isFrontCamera
-        val nextMode = if (nextFront && (state.currentMode == CaptureMode.ULTRAWIDE || state.currentMode == CaptureMode.FULL_RES_UNCROPPED)) {
-            CaptureMode.PHOTO_12MP
+        val nextMode = if (nextFront && state.currentMode == CaptureMode.ULTRAWIDE) {
+            CaptureMode.PHOTO_16MP
         } else {
             state.currentMode
         }

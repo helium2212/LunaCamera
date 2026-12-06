@@ -62,7 +62,6 @@ import com.lunacamera.app.ui.components.PixelSettingsSheet
 import com.lunacamera.app.ui.components.PixelViewfinderOverlay
 import com.lunacamera.app.ui.components.PixelZoomBar
 import com.lunacamera.app.ui.theme.PixelColors
-import kotlin.math.round
 
 @Composable
 fun CameraScreen(
@@ -398,20 +397,11 @@ fun CameraScreen(
                     .padding(horizontal = 16.dp)
             ) {
                 if (!isVideoCategory) {
-                    val actualMaxMp = uiState.topology?.mainFullResSize?.let { sz ->
-                        val mp = (sz.width.toLong() * sz.height.toLong()) / 1_000_000.0
-                        if (mp >= 10.0) "${round(mp).toInt()}MP MAX" else "${"%.1f".format(mp)}MP MAX"
-                    } ?: "${uiState.deviceProfile.maxFullResMegapixels}MP MAX"
-
                     uiState.availablePhotoModes.forEach { mode ->
                         val selected = (mode == uiState.currentMode) ||
-                            (uiState.currentMode == CaptureMode.ULTRAWIDE && mode == CaptureMode.PHOTO_12MP)
-                        val label = when (mode) {
-                            CaptureMode.FULL_RES_UNCROPPED -> actualMaxMp
-                            else -> mode.shortLabel
-                        }
+                            (uiState.currentMode == CaptureMode.ULTRAWIDE && mode == CaptureMode.PHOTO_16MP)
                         PixelModeChip(
-                            label = label,
+                            label = mode.shortLabel,
                             selected = selected,
                             onClick = { viewModel.selectMode(mode) }
                         )
