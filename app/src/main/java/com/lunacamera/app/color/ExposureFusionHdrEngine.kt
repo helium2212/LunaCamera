@@ -110,7 +110,7 @@ object ExposureFusionHdrEngine {
         val smoothMask = blurFloatMask(blurFloatMask(rawMask, maskW, maskH, 2), maskW, maskH, 2)
 
         // 3. Parallel Pyramid Blend across all 8 CPU cores
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->

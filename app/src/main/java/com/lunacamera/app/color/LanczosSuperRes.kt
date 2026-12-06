@@ -34,7 +34,7 @@ object LanczosSuperRes {
         val srcPix = IntArray(srcW * srcH)
         src.getPixels(srcPix, 0, srcW, 0, 0, srcW, srcH)
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
 
         // Pass 1: Horizontal 4-tap Catmull-Rom (srcW x srcH -> dstW x srcH)
         val tempPix = IntArray(dstW * srcH)

@@ -16,7 +16,6 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.TonemapCurve
-import android.os.PowerManager
 import android.media.ImageReader
 import android.media.MediaRecorder
 import android.net.Uri
@@ -57,7 +56,6 @@ class LunaCameraEngine(
     private val glRenderer = LunaGlVideoRenderer()
     private val gyroStabilizer = GyroStabilizer(context)
     private val smartAf = SmartAutofocusController()
-    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var cameraThread: HandlerThread? = null
@@ -111,8 +109,6 @@ class LunaCameraEngine(
     private var lastSensorIso: Int = 200
     @Volatile
     private var lastSensorExposureNs: Long = 16_666_666L
-    private var lastThermalCheckMs: Long = 0L
-    private var thermalGuardNotified: Boolean = false
     private var pendingAfCaptureRunnable: Runnable? = null
     private var tapAfResetRunnable: Runnable? = null
     private var burstWatchdogRunnable: Runnable? = null
@@ -626,19 +622,7 @@ class LunaCameraEngine(
                     }
                 }
             }
-            // TDD Section 5: Pixel 7a 4K@60fps Thermal Guard (checked every 3 seconds)
-            if (isRecordingInternal && currentVideoQuality == VideoQuality.UHD_4K_60) {
-                val now = System.currentTimeMillis()
-                if (now - lastThermalCheckMs > 3000L) {
-                    lastThermalCheckMs = now
-                    val severe = powerManager.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
-                    glRenderer.setThermalGuardActive(severe)
-                    if (severe && !thermalGuardNotified) {
-                        thermalGuardNotified = true
-                        onStatusMessage?.invoke("Thermal Guard: Đã giảm tải GPU để giữ 4K60 ổn định")
-                    }
-                }
-            }
+
         }
     }
 
@@ -1528,8 +1512,6 @@ class LunaCameraEngine(
     fun stopVideoRecording() {
         if (!isRecordingInternal) return
         isRecordingInternal = false
-        thermalGuardNotified = false
-        glRenderer.setThermalGuardActive(false)
         glRenderer.stopRecording()
 
         val recorder = mediaRecorder

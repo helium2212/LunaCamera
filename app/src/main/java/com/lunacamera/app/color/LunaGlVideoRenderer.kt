@@ -126,8 +126,6 @@ class LunaGlVideoRenderer {
     private var softwareEisEnabled: Boolean = false
     private var gyroStabilizer: GyroStabilizer? = null
     private var currentFramePose: StabilizedPose = StabilizedPose(0f, 0f, 0f, 0f, 0f)
-    @Volatile
-    private var thermalGuardActive: Boolean = false
 
     // Monotonic presentation timestamp tracking for rock-solid MP4 muxing & TimeShift
     private var recordingStartPtsNs: Long = 0L
@@ -164,10 +162,6 @@ class LunaGlVideoRenderer {
                 put(floats)
                 position(0)
             }
-    }
-
-    fun setThermalGuardActive(active: Boolean) {
-        thermalGuardActive = active
     }
 
     fun setSoftwareEis(enabled: Boolean, stabilizer: GyroStabilizer?) {
@@ -487,9 +481,9 @@ class LunaGlVideoRenderer {
         u2DVideoDenoiseLoc = GLES30.glGetUniformLocation(display2DProgramId, "uVideoDenoise")
         u2DLutTexLoc = GLES30.glGetUniformLocation(display2DProgramId, "sLut3D")
 
-        // Cap FBO at 1920x1080 so Mali-G615 & Mali-G710 sustain silky 30fps even in 4K PureVideo!
-        fboWidth = streamBufferWidth.coerceIn(640, 1920)
-        fboHeight = streamBufferHeight.coerceIn(480, 1080)
+        // Balanced GPU Clock FBO (1280x720): keeps Mali-G710 & Mali-G615 at moderate clock & steady FPS!
+        fboWidth = streamBufferWidth.coerceIn(640, 1280)
+        fboHeight = streamBufferHeight.coerceIn(360, 720)
 
         GLES30.glGenFramebuffers(2, historyFboIds, 0)
         GLES30.glGenTextures(2, historyTexIds, 0)
@@ -641,7 +635,7 @@ class LunaGlVideoRenderer {
         }
 
         val params = shaderParamsRef.get()
-        val useTemporal3dnr = temporal3dnrReady && !thermalGuardActive && params.temporal3dnrStrength > 0.01f
+        val useTemporal3dnr = temporal3dnrReady && params.temporal3dnrStrength > 0.01f
         var active2DTexId = 0
         if (useTemporal3dnr) {
             active2DTexId = runTemporal3dnrPass(params.temporal3dnrStrength)
@@ -751,7 +745,7 @@ class LunaGlVideoRenderer {
         if (u2DSatLoc >= 0) GLES30.glUniform1f(u2DSatLoc, params.saturation)
         if (u2DShadowLiftLoc >= 0) GLES30.glUniform1f(u2DShadowLiftLoc, params.shadowLift)
         if (u2DHighlightRollLoc >= 0) GLES30.glUniform1f(u2DHighlightRollLoc, params.highlightRollOff)
-        if (u2DSharpenLoc >= 0) GLES30.glUniform1f(u2DSharpenLoc, if (thermalGuardActive) 0.0f else params.sharpenAmount)
+        if (u2DSharpenLoc >= 0) GLES30.glUniform1f(u2DSharpenLoc, params.sharpenAmount)
         if (u2DTexelSizeLoc >= 0) GLES30.glUniform2f(u2DTexelSizeLoc, 1f / viewportW.toFloat(), 1f / viewportH.toFloat())
         if (u2DCinemaBarsLoc >= 0) GLES30.glUniform1f(u2DCinemaBarsLoc, if (params.cinemaScope235 && isRecorderTarget) 0.122f else 0.0f)
 
@@ -764,7 +758,7 @@ class LunaGlVideoRenderer {
             if (u2DRollingSkewLoc >= 0) GLES30.glUniform2f(u2DRollingSkewLoc, 0.0f, 0.0f)
         }
         if (u2DVideoDenoiseLoc >= 0) {
-            GLES30.glUniform1f(u2DVideoDenoiseLoc, if (thermalGuardActive) 0.0f else (params.videoDenoiseStrength * 0.55f))
+            GLES30.glUniform1f(u2DVideoDenoiseLoc, (params.videoDenoiseStrength * 0.55f))
         }
         if (lut3DSupported && u2DLutTexLoc >= 0) {
             val lutIdx = params.modeId.coerceIn(0, lutTextureIds.lastIndex)
@@ -808,7 +802,7 @@ class LunaGlVideoRenderer {
         GLES30.glUniform1f(uShadowLiftLoc, params.shadowLift)
         GLES30.glUniform1f(uHighlightRollLoc, params.highlightRollOff)
         // Thermal Guard (TDD Section 5): automatically disable GPU CAS sharpening under SEVERE thermal state
-        GLES30.glUniform1f(uSharpenLoc, if (thermalGuardActive) 0.0f else params.sharpenAmount)
+        GLES30.glUniform1f(uSharpenLoc, params.sharpenAmount)
         GLES30.glUniform2f(uTexelSizeLoc, 1f / viewportW.toFloat(), 1f / viewportH.toFloat())
         GLES30.glUniform1f(uCinemaBarsLoc, if (params.cinemaScope235 && isRecorderTarget) 0.122f else 0.0f)
 
@@ -822,7 +816,7 @@ class LunaGlVideoRenderer {
             GLES30.glUniform2f(uRollingSkewLoc, 0.0f, 0.0f)
         }
         if (uVideoDenoiseLoc >= 0) {
-            GLES30.glUniform1f(uVideoDenoiseLoc, if (thermalGuardActive) 0.0f else params.videoDenoiseStrength)
+            GLES30.glUniform1f(uVideoDenoiseLoc, params.videoDenoiseStrength)
         }
 
         if (lut3DSupported && uLutTexLoc >= 0) {
@@ -878,7 +872,7 @@ void main() {
 
         private const val FRAGMENT_SHADER = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision highp float;
+precision mediump float;
 precision mediump sampler3D;
 
 in vec2 vTexCoord;
@@ -1081,7 +1075,7 @@ void main() {
         // while immediately snapping to current frame on moving objects (zero ghosting!).
         private const val TEMPORAL_3DNR_FRAGMENT_SHADER = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision highp float;
+precision mediump float;
 in vec2 vOesCoord;
 in vec2 vHistCoord;
 out vec4 fragColor;

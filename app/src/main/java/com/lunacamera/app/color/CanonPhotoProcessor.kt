@@ -405,7 +405,7 @@ object CanonPhotoProcessor {
         }
         val w = reference.width
         val h = reference.height
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (h + cores - 1) / cores
 
         // Build 160px luminance proxy for reference frame once
@@ -555,7 +555,7 @@ object CanonPhotoProcessor {
         val shiftX = (pdx * (w.toFloat() / proxyW.toFloat())).roundToInt().coerceIn(-64, 64)
         val shiftY = (pdy * (h.toFloat() / proxyH.toFloat())).roundToInt().coerceIn(-64, 64)
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->
@@ -743,7 +743,7 @@ object CanonPhotoProcessor {
         val scaleX = srcW.toFloat() / dstW.toFloat()
         val scaleY = srcH.toFloat() / dstH.toFloat()
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (dstH + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->
@@ -825,7 +825,7 @@ object CanonPhotoProcessor {
     ) = coroutineScope {
         val w = bitmap.width
         val h = bitmap.height
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (h + cores - 1) / cores
 
         // Adaptive bilateral range threshold scaled by real camera ISO
@@ -1200,7 +1200,7 @@ object CanonPhotoProcessor {
             lutB[i] = (bVal * 255f + 0.5f).toInt().coerceIn(0, 255)
         }
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (h + cores - 1) / cores
         // Gentle shadow lift (prevents washing out blacks!) + strong highlight recovery
         // Software Light-Gathering Boost: lifts shadows & lower-midtones cleanly in dim light while keeping highlights unclipped
@@ -1414,7 +1414,7 @@ object CanonPhotoProcessor {
         val cG = Color.green(centerPixel)
         val cB = Color.blue(centerPixel)
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+        val cores = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val rowsPerBand = (h + cores - 1) / cores
 
         val jobs = (0 until cores).map { band ->
